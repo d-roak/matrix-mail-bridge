@@ -1,0 +1,3 @@
+# One mailbox per line: address, then an app password (not the login password).
+# On the server: /opt/matrix/mailbridge/accounts, owner root:65532, mode 0640.
+yuta@droak.sh CHANGE_ME_APP_PASSWORD

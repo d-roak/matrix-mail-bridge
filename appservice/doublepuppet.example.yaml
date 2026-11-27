@@ -1,0 +1,13 @@
+# Optional. Lets the bridge accept room invites for the owner. Whoever holds this as_token can act
+# as the owner. If a double puppet appservice already exists (setup-bridges.py writes one), reuse it.
+id: doublepuppet
+url: null
+as_token: CHANGE_ME_DOUBLEPUPPET_TOKEN
+hs_token: CHANGE_ME_UNUSED_TOKEN
+sender_localpart: doublepuppet_unused_sender
+rate_limited: false
+namespaces:
+  users:
+    # Only the owner.
+    - exclusive: false
+      regex: '@CHANGE_ME_OWNER_LOCALPART:droak\.sh'

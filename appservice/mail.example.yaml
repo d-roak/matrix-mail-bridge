@@ -1,0 +1,18 @@
+# Copy into the homeserver's appservice directory as mail.yaml and fill in both tokens.
+id: mail
+# How the homeserver reaches the bridge.
+url: http://mailbridge:29330
+as_token: CHANGE_ME_AS_TOKEN
+hs_token: CHANGE_ME_HS_TOKEN
+sender_localpart: mailbot
+rate_limited: false
+namespaces:
+  users:
+    - exclusive: true
+      regex: '@mail_.*:droak\.sh'
+    - exclusive: true
+      regex: '@mailbot:droak\.sh'
+  aliases:
+    - exclusive: true
+      regex: '#mail_.*:droak\.sh'
+  rooms: []

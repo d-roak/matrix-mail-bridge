@@ -1,0 +1,8 @@
+/target
+.env
+accounts
+/appservice/*.yaml
+!/appservice/*.example.yaml
+*.db
+*.db-wal
+*.db-shm

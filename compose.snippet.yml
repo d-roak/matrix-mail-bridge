@@ -1,0 +1,32 @@
+# Merge into /opt/matrix/compose.yml (project "matrix"). Source goes in /opt/matrix/mailbridge/src.
+services:
+  tuwunel:
+    networks:
+      web: {}
+      bridges:
+        # The bridge is on both networks. A plain "tuwunel" could resolve to the address on "web",
+        # which tuwunel.toml does not trust; this name exists only on "bridges".
+        aliases: [tuwunel-bridges]
+  mailbridge:
+    build: ./mailbridge/src
+    image: matrix-mail-bridge:local
+    restart: unless-stopped
+    environment:
+      MMB_HOMESERVER_URL: http://tuwunel-bridges:8008
+      MMB_SERVER_NAME: droak.sh
+      MMB_OWNER_MXID: "@me:droak.sh"
+      MMB_JMAP_URL: http://stalwart:8080
+    # Tokens only. The whole file is passed through, so a mistyped MMB_ setting is rejected.
+    env_file: [./mailbridge/env]
+    volumes:
+      - ./mailbridge/accounts:/run/secrets/accounts:ro
+      - mailbridge_state:/state
+    # web: Stalwart. bridges: Tuwunel.
+    networks: [web, bridges]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    stop_grace_period: 2m
+volumes:
+  mailbridge_state:
