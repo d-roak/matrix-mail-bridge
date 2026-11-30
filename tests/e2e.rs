@@ -19,14 +19,16 @@ use matrix_mail_bridge::{
 use reqwest::{Method, Url};
 use serde_json::{Value, json};
 use std::{
+	collections::HashMap,
 	path::Path,
 	process::Command,
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::{Duration, Instant},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Notify;
 
 const TUWUNEL: &str = "ghcr.io/matrix-construct/tuwunel:v2.1.0";
@@ -181,8 +183,8 @@ impl Mailbox {
 }
 
 /// A Stalwart with accounts yuta (reached with an app password), alice and bob.
-async fn stalwart() -> (Container, String, Vec<Mailbox>) {
-	let container = Container(format!("mmb-it-mail-{}", std::process::id()));
+async fn stalwart(tag: &str) -> (Container, String, Vec<Mailbox>) {
+	let container = Container(format!("mmb-it-mail-{tag}-{}", std::process::id()));
 	let recovery = format!("STALWART_RECOVERY_ADMIN={}:{}", ADMIN.0, ADMIN.1);
 	docker(&[
 		"run",
@@ -251,12 +253,22 @@ struct Proxy {
 	upstream: String,
 	lose_answer: Arc<AtomicBool>,
 	submissions: Arc<AtomicUsize>,
+	/// Id of an email whose full text the "server" returns unreadable.
+	poison: Arc<Mutex<Option<String>>>,
 }
 
 async fn forward(Shared(proxy): Shared<Proxy>, request: Request<Body>) -> Response<Body> {
 	let (head, body) = request.into_parts();
 	let body: Bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
 	let submission = String::from_utf8_lossy(&body).contains("\"EmailSubmission/set\"");
+	let poison = proxy.poison.lock().unwrap().clone();
+	if let Some(id) = poison {
+		let body = String::from_utf8_lossy(&body);
+		if body.contains("fetchTextBodyValues") && body.contains(&format!("\"{id}\"")) {
+			let unreadable = json!({ "methodResponses": [["Email/get", { "list": [{}] }, "0"]] });
+			return Response::new(Body::from(unreadable.to_string()));
+		}
+	}
 	let url = format!("{}{}", proxy.upstream, head.uri.path_and_query().unwrap());
 	let client = reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
@@ -362,7 +374,7 @@ impl Owner {
 	}
 }
 
-async fn tuwunel(dir: &Path, bridge_port: u16) -> (Container, Owner) {
+async fn tuwunel(tag: &str, dir: &Path, bridge_port: u16) -> (Container, Owner) {
 	// The shipped example registrations, filled in the way the README describes.
 	let registrations = dir.join("appservices");
 	std::fs::create_dir(&registrations).unwrap();
@@ -380,7 +392,7 @@ async fn tuwunel(dir: &Path, bridge_port: u16) -> (Container, Owner) {
 	std::fs::write(registrations.join("mail.yaml"), mail).unwrap();
 	std::fs::write(registrations.join("doublepuppet.yaml"), puppet).unwrap();
 
-	let container = Container(format!("mmb-it-hs-{}", std::process::id()));
+	let container = Container(format!("mmb-it-hs-{tag}-{}", std::process::id()));
 	let mut args = vec![
 		"create",
 		"--name",
@@ -399,6 +411,8 @@ async fn tuwunel(dir: &Path, bridge_port: u16) -> (Container, Owner) {
 		"TUWUNEL_ALLOW_REGISTRATION=true",
 		"TUWUNEL_REGISTRATION_TOKEN=it-token",
 		"TUWUNEL_APPSERVICE_DIR=/appservices",
+		// Lets the throwaway server reach the test's push gateway on the host.
+		"TUWUNEL_IP_RANGE_DENYLIST=[]",
 	] {
 		args.extend(["-e", e]);
 	}
@@ -464,7 +478,7 @@ async fn settle(engine: &mut Engine) {
 #[ignore = "needs Docker and the Stalwart and Tuwunel images"]
 async fn against_real_stalwart_and_tuwunel() {
 	let dir = tempfile::tempdir().unwrap();
-	let (_mail, mail_base, mut boxes) = stalwart().await;
+	let (_mail, mail_base, mut boxes) = stalwart("live").await;
 	let (bob, alice, yuta) = (boxes.pop().unwrap(), boxes.pop().unwrap(), boxes.pop().unwrap());
 	yuta.place("inbox", "before the bridge", Some("2020-01-01T00:00:00Z"))
 		.await;
@@ -473,6 +487,7 @@ async fn against_real_stalwart_and_tuwunel() {
 		upstream: mail_base,
 		lose_answer: Arc::default(),
 		submissions: Arc::default(),
+		poison: Arc::default(),
 	};
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let proxy_url = format!("http://{}", listener.local_addr().unwrap());
@@ -482,7 +497,7 @@ async fn against_real_stalwart_and_tuwunel() {
 	// Docker Desktop forwards host.docker.internal to the host's loopback; native Linux does not.
 	let bind = std::env::var("MMB_IT_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
 	let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
-	let (_hs, owner) = tuwunel(dir.path(), listener.local_addr().unwrap().port()).await;
+	let (_hs, owner) = tuwunel("live", dir.path(), listener.local_addr().unwrap().port()).await;
 
 	let vars = |backfill: &str| {
 		[
@@ -767,4 +782,708 @@ async fn against_real_stalwart_and_tuwunel() {
 		.query_row("SELECT count(*) FROM emails", [], |r| r.get(0))
 		.unwrap();
 	assert_eq!(rows, 1);
+}
+
+/// Seconds since the epoch of a UTCDate.
+fn secs(date: &str) -> i64 {
+	OffsetDateTime::parse(date, &Rfc3339).unwrap().unix_timestamp()
+}
+
+/// An email to put into folders. `thread` ties emails into one JMAP thread.
+struct Old<'a> {
+	folders: &'a [&'a str],
+	thread: &'a str,
+	text: &'a str,
+	from: &'a str,
+	at: &'a str,
+}
+
+impl Mailbox {
+	/// Id of a mailbox by role, or by name when it has none.
+	async fn folder(&self, name: &str) -> String {
+		let all = self.call("Mailbox/get", json!({ "ids": null })).await;
+		let all = all["list"].as_array().unwrap();
+		let found = all
+			.iter()
+			.find(|m| m["role"] == name)
+			.or_else(|| all.iter().find(|m| m["name"] == name));
+		found.unwrap_or_else(|| panic!("no folder {name}"))["id"]
+			.as_str()
+			.unwrap()
+			.to_owned()
+	}
+
+	async fn put(&self, mail: Old<'_>) -> String {
+		let mut folders = serde_json::Map::new();
+		for folder in mail.folders {
+			folders.insert(self.folder(folder).await, json!(true));
+		}
+		let id = format!("{}@old.example.test", mail.text.replace(' ', "-"));
+		let root = format!("root-{}@old.example.test", mail.thread);
+		let email = json!({
+			"mailboxIds": folders,
+			"from": [{ "email": mail.from }],
+			"to": [{ "email": "yuta@example.test" }],
+			"subject": mail.thread,
+			"receivedAt": mail.at,
+			"messageId": [id],
+			"references": [root],
+			"bodyValues": { "t": { "value": mail.text } },
+			"textBody": [{ "partId": "t", "type": "text/plain" }],
+		});
+		let created = self.call("Email/set", json!({ "create": { "m": email } })).await;
+		created["created"]["m"]["id"].as_str().unwrap().to_owned()
+	}
+}
+
+impl Owner {
+	/// Status of a call that may be refused.
+	async fn status(&self, method: Method, path: &[&str], body: Value) -> StatusCode {
+		let request = reqwest::Client::new()
+			.request(method, self.url(path))
+			.bearer_auth(&self.token)
+			.json(&body);
+		StatusCode::from_u16(request.send().await.unwrap().status().as_u16()).unwrap()
+	}
+
+	async fn sync(&self) -> Value {
+		let mut url = self.url(&["_matrix", "client", "v3", "sync"]);
+		url.set_query(Some("timeout=0"));
+		let response = reqwest::Client::new()
+			.get(url)
+			.bearer_auth(&self.token)
+			.send()
+			.await
+			.unwrap();
+		response.json().await.unwrap()
+	}
+
+	/// Unread notifications of a joined room.
+	async fn unread(&self, room: &str) -> u64 {
+		let sync = self.sync().await;
+		let room = &sync["rooms"]["join"][room];
+		assert!(!room.is_null(), "not joined");
+		room["unread_notifications"]["notification_count"].as_u64().unwrap_or(0)
+	}
+
+	/// Message bodies and timestamps of a room, oldest first.
+	async fn timeline(&self, room: &str) -> Vec<Value> {
+		let mut url = self.url(&["_matrix", "client", "v3", "rooms", room, "messages"]);
+		url.set_query(Some("dir=f&limit=200"));
+		let page: Value = reqwest::Client::new()
+			.get(url)
+			.bearer_auth(&self.token)
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		page["chunk"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|e| e["type"] == "m.room.message")
+			.cloned()
+			.collect()
+	}
+
+	/// The one message containing `text`, as (room, event).
+	async fn one(&self, text: &str) -> (String, Value) {
+		let mut found = self.find(text).await;
+		assert_eq!(found.len(), 1, "{text}");
+		found.remove(0)
+	}
+
+	async fn fully_read(&self, room: &str) -> Option<String> {
+		let sync = self.sync().await;
+		let events = sync["rooms"]["join"][room]["account_data"]["events"].as_array()?;
+		let marker = events.iter().find(|e| e["type"] == "m.fully_read")?;
+		marker["content"]["event_id"].as_str().map(str::to_owned)
+	}
+
+	/// What Tuwunel gives clients to order rooms by.
+	async fn bump_stamps(&self) -> HashMap<String, u64> {
+		let sliding = self
+			.call(
+				Method::POST,
+				&["_matrix", "client", "unstable", "org.matrix.simplified_msc3575", "sync"],
+				Some(json!({ "lists": { "all": { "ranges": [[0, 50]], "required_state": [], "timeline_limit": 1 } } })),
+			)
+			.await;
+		let rooms = sliding["rooms"].as_object().unwrap();
+		rooms
+			.iter()
+			.filter_map(|(id, room)| Some((id.clone(), room["bump_stamp"].as_u64()?)))
+			.collect()
+	}
+
+	async fn children(&self, space: &str) -> Vec<String> {
+		let state = self
+			.call(Method::GET, &["_matrix", "client", "v3", "rooms", space, "state"], None)
+			.await;
+		let mut children: Vec<String> = state
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|e| e["type"] == "m.space.child" && e["content"]["via"].is_array())
+			.map(|e| e["state_key"].as_str().unwrap().to_owned())
+			.collect();
+		children.sort();
+		children
+	}
+}
+
+async fn last_message(owner: &Owner, room: &str) -> String {
+	let timeline = owner.timeline(room).await;
+	timeline.last().unwrap()["event_id"].as_str().unwrap().to_owned()
+}
+
+fn thread_rooms(db: &Path) -> Vec<String> {
+	let conn = rusqlite::Connection::open(db).unwrap();
+	let mut stmt = conn
+		.prepare("SELECT DISTINCT room_id FROM rooms ORDER BY room_id")
+		.unwrap();
+	let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+	rows.map(Result::unwrap).collect()
+}
+
+type Pushes = Arc<Mutex<Vec<Value>>>;
+
+async fn push(Shared(pushes): Shared<Pushes>, body: Bytes) -> axum::Json<Value> {
+	let value: Value = serde_json::from_slice(&body).unwrap();
+	pushes.lock().unwrap().push(value["notification"].clone());
+	axum::Json(json!({ "rejected": [] }))
+}
+
+/// Pushes so far, counted by event type (and message type where the gateway is told).
+fn push_summary(pushes: &Pushes) -> std::collections::BTreeMap<String, usize> {
+	let mut summary = std::collections::BTreeMap::new();
+	for p in pushes.lock().unwrap().iter() {
+		let key = format!(
+			"{} {} {}",
+			p["type"], p["content"]["msgtype"], p["content"]["membership"]
+		);
+		*summary.entry(key).or_insert(0) += 1;
+	}
+	summary
+}
+
+fn count(db: &Path, sql: &str) -> i64 {
+	rusqlite::Connection::open(db)
+		.unwrap()
+		.query_row(sql, [], |r| r.get(0))
+		.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and the Stalwart and Tuwunel images"]
+async fn history_and_space() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = dir.path().join("bridge.db");
+	let (_mail, mail_base, mut boxes) = stalwart("history").await;
+	let (bob, alice, yuta) = (boxes.pop().unwrap(), boxes.pop().unwrap(), boxes.pop().unwrap());
+	let proxy = Proxy {
+		upstream: mail_base,
+		lose_answer: Arc::default(),
+		submissions: Arc::default(),
+		poison: Arc::default(),
+	};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+	let proxy_app = Router::new().fallback(forward).with_state(proxy.clone());
+	tokio::spawn(async move { axum::serve(listener, proxy_app).await.unwrap() });
+	let bind = std::env::var("MMB_IT_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+	let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+	let port = listener.local_addr().unwrap().port();
+	let (_hs, owner) = tuwunel("history", dir.path(), port).await;
+	// A push gateway on the bridge's port, to see which events would reach the owner's phone.
+	let pushes: Pushes = Arc::default();
+	owner
+		.call(
+			Method::POST,
+			&["_matrix", "client", "v3", "pushers", "set"],
+			Some(json!({
+				"kind": "http", "app_id": "mmb.test", "app_display_name": "t", "device_display_name": "t",
+				"pushkey": "k", "lang": "en",
+				"data": { "url": format!("http://host.docker.internal:{port}/_matrix/push/v1/notify") },
+			})),
+		)
+		.await;
+
+	// An "Archive" folder as an IMAP copy makes it: found by name when it has no role.
+	let all = yuta.call("Mailbox/get", json!({ "ids": null })).await;
+	let roles: Vec<(&str, &str)> = all["list"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|m| (m["name"].as_str().unwrap(), m["role"].as_str().unwrap_or("-")))
+		.collect();
+	println!("default folders: {roles:?}");
+	if !roles.iter().any(|(name, _)| *name == "Archive") {
+		yuta.call("Mailbox/set", json!({ "create": { "a": { "name": "Archive" } } }))
+			.await;
+	}
+
+	let vars = |puppet: bool, since: &str, limit: &str| {
+		[
+			("MMB_HOMESERVER_URL", owner.base.as_str()),
+			("MMB_SERVER_NAME", "droak.sh"),
+			("MMB_OWNER_MXID", "@me:droak.sh"),
+			("MMB_AS_TOKEN", "as-secret"),
+			("MMB_HS_TOKEN", "hs-secret"),
+			("MMB_DOUBLEPUPPET_TOKEN", if puppet { "as_token:dp-secret" } else { "" }),
+			("MMB_JMAP_URL", proxy_url.as_str()),
+			("MMB_HISTORY_SINCE", since),
+			("MMB_HISTORY_LIMIT", limit),
+		]
+		.map(|(k, v)| (k.to_owned(), v.to_owned()))
+	};
+	let accounts = parse_accounts(&format!("{} {}", yuta.login, yuta.password)).unwrap();
+	let state = Arc::new(State::open(&db).unwrap());
+	let app = App {
+		config: Arc::new(Config::from_vars(vars(true, "", "")).unwrap()),
+		state: state.clone(),
+		wake: Arc::new(Notify::new()),
+	};
+	let gateway = Router::new()
+		.route("/_matrix/push/v1/notify", axum::routing::post(push))
+		.with_state(pushes.clone());
+	tokio::spawn(async move { axum::serve(listener, router(app).merge(gateway)).await.unwrap() });
+	// A new engine on the same database is a restart.
+	let engine = async |puppet: bool, since: &str, limit: &str| {
+		let config = Arc::new(Config::from_vars(vars(puppet, since, limit)).unwrap());
+		let mut engine = Engine::new(config, accounts.clone(), state.clone()).unwrap();
+		engine.poll = Duration::ZERO;
+		engine.history_slice = Duration::ZERO;
+		engine.start().await.unwrap();
+		engine
+	};
+	let waiting = || count(&db, "SELECT count(*) FROM history WHERE done = 0");
+	let imported = || count(&db, "SELECT count(*) FROM history WHERE done = 1");
+	let planned = |since: &str, limit: &str| {
+		let key = format!("{}:{limit}", secs(&format!("{since}T00:00:00Z")));
+		state.meta("history:yuta@example.test").unwrap() == Some(key)
+	};
+	macro_rules! run_import {
+		($engine:expr, $since:expr, $limit:expr) => {
+			until(&mut $engine, "the import", async || {
+				planned($since, $limit) && waiting() == 0
+			})
+			.await;
+			settle(&mut $engine).await;
+		};
+	}
+
+	// Before the upgrade: live bridging only. Two threads get a room.
+	let me = "yuta@example.test";
+	let (a, b) = ("alice@example.test", "bob@example.test");
+	let mut live = engine(true, "", "").await;
+	live.tick().await.unwrap();
+	let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+	for (thread, text) in [("foxtrot", "fox live"), ("golf", "golf live")] {
+		yuta.put(Old {
+			folders: &["inbox"],
+			thread,
+			text,
+			from: b,
+			at: &now,
+		})
+		.await;
+	}
+	until(&mut live, "live mail", async || {
+		owner.find("fox live").await.len() == 1 && owner.find("golf live").await.len() == 1
+	})
+	.await;
+	let fox = owner.one("fox live").await.0;
+	let (golf, golf_event) = owner.one("golf live").await;
+	let read = golf_event["event_id"].as_str().unwrap();
+	owner
+		.call(
+			Method::POST,
+			&["_matrix", "client", "v3", "rooms", &golf, "read_markers"],
+			Some(json!({ "m.fully_read": read, "m.read": read })),
+		)
+		.await;
+	settle(&mut live).await;
+	assert!(owner.unread(&fox).await > 0, "unread counting does not work here");
+	assert_eq!(owner.unread(&golf).await, 0);
+	drop(live);
+
+	// The state as the previous version left it: no new tables.
+	rusqlite::Connection::open(&db)
+		.unwrap()
+		.execute_batch(
+			"DROP TABLE history; DROP TABLE spaced; DROP TABLE uninvited; DELETE FROM meta WHERE key = 'space';",
+		)
+		.unwrap();
+	let state_again = State::open(&db).unwrap();
+	drop(state_again);
+
+	// Old mail. Dates are fixed and long before the test runs.
+	let mail = |folders, thread, text, from, at| Old {
+		folders,
+		thread,
+		text,
+		from,
+		at,
+	};
+	for m in [
+		mail(&["inbox"], "alpha", "alpha one", a, "2025-07-01T10:00:00Z"),
+		mail(&["sent"], "alpha", "alpha mine", me, "2025-07-02T10:00:00Z"),
+		mail(&["Archive"], "bravo", "bravo one", a, "2025-08-01T10:00:00Z"),
+		mail(&["Archive"], "bravo", "bravo two", b, "2025-08-02T10:00:00Z"),
+		mail(&["sent"], "charlie", "only sent", me, "2025-08-10T10:00:00Z"),
+		mail(&["inbox"], "delta", "delta early", a, "2025-05-01T10:00:00Z"),
+		mail(&["inbox"], "delta", "delta late", a, "2025-06-15T10:00:00Z"),
+		mail(&["inbox"], "foxtrot", "fox old", a, "2025-06-10T10:00:00Z"),
+		mail(&["inbox"], "golf", "golf old", a, "2025-06-09T10:00:00Z"),
+		mail(&["junk"], "x1", "in junk", a, "2025-07-05T10:00:00Z"),
+		mail(&["trash"], "x2", "in trash", a, "2025-07-05T10:00:00Z"),
+		mail(&["drafts"], "x3", "in drafts", me, "2025-07-05T10:00:00Z"),
+		mail(&["inbox", "trash"], "x4", "inbox and trash", a, "2025-07-05T10:00:00Z"),
+		mail(
+			&["Archive", "junk"],
+			"x5",
+			"archive and junk",
+			a,
+			"2025-07-05T10:00:00Z",
+		),
+		mail(
+			&["inbox", "Archive"],
+			"hotel",
+			"in two folders",
+			a,
+			"2025-06-02T10:00:00Z",
+		),
+	] {
+		yuta.put(m).await;
+	}
+	let bad = yuta
+		.put(mail(
+			&["Archive"],
+			"alpha",
+			"alpha unreadable",
+			a,
+			"2025-07-03T10:00:00Z",
+		))
+		.await;
+	*proxy.poison.lock().unwrap() = Some(bad);
+
+	// Upgraded, history off: existing rooms join the space and nothing is posted again.
+	let mut off = engine(true, "", "").await;
+	settle(&mut off).await;
+	let space = state.meta("space").unwrap().unwrap();
+	let mut expected = vec![fox.clone(), golf.clone()];
+	expected.sort();
+	assert_eq!(owner.children(&space).await, expected);
+	assert!(owner.rooms().await.contains(&space));
+	assert_eq!(owner.find("fox live").await.len(), 1);
+	assert!(owner.find("alpha").await.is_empty(), "history ran while off");
+	drop(off);
+
+	// The owner can neither invite to the space, change it nor post in it.
+	let space_path = |rest: &[&'static str]| {
+		let mut path = vec!["_matrix", "client", "v3", "rooms", space.as_str()];
+		path.extend(rest);
+		path
+	};
+	for (method, path, body) in [
+		(
+			Method::POST,
+			space_path(&["invite"]),
+			json!({ "user_id": "@mail_x=40y.test:droak.sh" }),
+		),
+		(
+			Method::PUT,
+			space_path(&["state", "m.room.name", ""]),
+			json!({ "name": "x" }),
+		),
+		(
+			Method::PUT,
+			space_path(&["state", "m.space.child", "!x:droak.sh"]),
+			json!({ "via": ["droak.sh"] }),
+		),
+		(
+			Method::PUT,
+			space_path(&["send", "m.room.message", "t"]),
+			json!({ "msgtype": "m.text", "body": "x" }),
+		),
+	] {
+		let status = owner.status(method, &path, body).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{path:?}");
+	}
+
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	println!("pushes from live bridging: {:?}", push_summary(&pushes));
+	assert!(
+		pushes.lock().unwrap().iter().any(|p| p["type"] == "m.room.message"),
+		"the push gateway sees nothing, so it proves nothing"
+	);
+	pushes.lock().unwrap().clear();
+
+	// First trial: at most 3. Newest threads first, whole threads only: bravo (2) and delta (1).
+	// alpha (3) does not fit the one place left after bravo.
+	let since = "2025-06-01";
+	let mut trial = engine(true, since, "3").await;
+	run_import!(trial, since, "3");
+	assert_eq!(imported(), 3);
+	for (text, there) in [
+		("bravo one", 1),
+		("bravo two", 1),
+		("delta late", 1),
+		("delta early", 0),
+		("alpha one", 0),
+		("fox old", 0),
+		("golf old", 0),
+		("in two folders", 0),
+	] {
+		assert_eq!(owner.find(text).await.len(), there, "{text}");
+	}
+	let (bravo, first) = owner.one("bravo one").await;
+	assert_eq!(
+		first["origin_server_ts"].as_i64().unwrap(),
+		secs("2025-08-01T10:00:00Z") * 1000,
+		"ts ignored"
+	);
+	assert_eq!(first["content"]["msgtype"], "m.text");
+	assert_eq!(first["sender"], "@mail_alice=40example.test:droak.sh");
+	assert!(owner.rooms().await.contains(&bravo), "owner not joined");
+	assert_eq!(owner.unread(&bravo).await, 0);
+	let last = last_message(&owner, &bravo).await;
+	assert_eq!(
+		owner.fully_read(&bravo).await.as_deref(),
+		Some(last.as_str()),
+		"no read marker"
+	);
+	// The room list follows arrival order, so the newest thread was imported last.
+	let delta = owner.one("delta late").await.0;
+	let stamps = owner.bump_stamps().await;
+	assert!(stamps[&bravo] > stamps[&delta], "{stamps:?}");
+	drop(trial);
+
+	// Raised to 6: only alpha (3) fits. Restarted after every few emails.
+	let mut raised = engine(true, since, "6").await;
+	until(&mut raised, "a partial import", async || {
+		planned(since, "6") && imported() >= 4
+	})
+	.await;
+	assert!(waiting() > 0);
+	assert!(
+		owner.find("alpha one").await.is_empty(),
+		"owner saw a room before it was filled"
+	);
+	drop(raised);
+	let mut raised = engine(true, since, "6").await;
+	run_import!(raised, since, "6");
+	assert_eq!(imported(), 6);
+	let (alpha, _) = owner.one("alpha one").await;
+	let timeline = owner.timeline(&alpha).await;
+	let times: Vec<i64> = timeline
+		.iter()
+		.map(|e| e["origin_server_ts"].as_i64().unwrap())
+		.collect();
+	assert_eq!(
+		times,
+		["2025-07-01T10:00:00Z", "2025-07-02T10:00:00Z", "2025-07-03T10:00:00Z"].map(|d| secs(d) * 1000)
+	);
+	assert_eq!(timeline[1]["sender"], "@mailbot:droak.sh");
+	assert_eq!(timeline[1]["content"]["msgtype"], "m.notice");
+	let shown = timeline[1]["content"]["body"].as_str().unwrap();
+	assert!(shown.starts_with("Sent from another mail client:") && shown.contains("alpha mine"));
+	assert!(
+		timeline[2]["content"]["body"]
+			.as_str()
+			.unwrap()
+			.contains("could not be bridged")
+	);
+	assert_eq!(owner.unread(&alpha).await, 0);
+	drop(raised);
+	*proxy.poison.lock().unwrap() = None;
+
+	// No limit: the rest, into new rooms and into the two existing ones.
+	let mut full = engine(true, since, "").await;
+	run_import!(full, since, "all");
+	assert_eq!(imported(), 9);
+	for text in [
+		"fox old",
+		"golf old",
+		"in two folders",
+		"bravo one",
+		"alpha one",
+		"delta late",
+		"fox live",
+	] {
+		assert_eq!(owner.find(text).await.len(), 1, "{text}");
+	}
+	for text in [
+		"only sent",
+		"delta early",
+		"in junk",
+		"in trash",
+		"in drafts",
+		"inbox and trash",
+		"archive and junk",
+	] {
+		assert!(owner.find(text).await.is_empty(), "{text}");
+	}
+	let (room, old) = owner.one("golf old").await;
+	assert_eq!(room, golf);
+	assert_eq!(
+		old["content"]["msgtype"], "m.notice",
+		"imported mail in a joined room must not notify"
+	);
+	assert_eq!(
+		old["origin_server_ts"].as_i64().unwrap(),
+		secs("2025-06-09T10:00:00Z") * 1000
+	);
+	assert_eq!(owner.unread(&golf).await, 0);
+	assert_eq!(owner.fully_read(&golf).await.as_deref(), old["event_id"].as_str());
+	assert!(owner.unread(&fox).await > 0, "import marked unread live mail as read");
+	assert_eq!(owner.fully_read(&fox).await, None);
+	// Every thread room, and only those. (joined_rooms also holds Tuwunel's admin room.)
+	let expected = thread_rooms(&db);
+	let joined = owner.rooms().await;
+	assert!(expected.iter().all(|r| joined.contains(r)));
+	assert_eq!(owner.children(&space).await, expected);
+	let state_events = owner
+		.call(Method::GET, &["_matrix", "client", "v3", "rooms", &golf, "state"], None)
+		.await;
+	assert!(
+		state_events
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|e| e["type"] == "m.space.parent" && e["state_key"] == space)
+	);
+
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	println!("pushes from history import: {:?}", push_summary(&pushes));
+	assert!(
+		pushes.lock().unwrap().iter().all(|p| p["type"] != "m.room.message"),
+		"an imported message was pushed"
+	);
+
+	// Nothing was sent and no imported event became a command.
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 0);
+	assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 0);
+
+	// A plain reply goes to the sender of the latest mail by date, although older mail from
+	// someone else was posted after it.
+	let reply = owner.say(&golf, "for bob").await;
+	until(&mut full, "the reply", async || {
+		state.send_state(&reply).unwrap() == Some(SendState::Sent) && !bob.received("for bob").await.is_empty()
+	})
+	.await;
+	assert!(alice.received("for bob").await.is_empty());
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 1);
+	drop(full);
+
+	// A crash between posting and recording: the retry must not post twice, in a joined room
+	// (bot-visible dedupe on the homeserver).
+	let conn = rusqlite::Connection::open(&db).unwrap();
+	let id: String = conn
+		.query_row(
+			"SELECT email_id FROM events JOIN emails USING (account, email_id) WHERE event_id = ?1",
+			[old["event_id"].as_str().unwrap()],
+			|r| r.get(0),
+		)
+		.unwrap();
+	for sql in [
+		"DELETE FROM events WHERE email_id = ?1",
+		"DELETE FROM emails WHERE email_id = ?1",
+		"UPDATE history SET done = 0 WHERE email_id = ?1",
+	] {
+		assert_eq!(conn.execute(sql, [&id]).unwrap(), 1);
+	}
+	drop(conn);
+	let mut resumed = engine(true, since, "").await;
+	run_import!(resumed, since, "all");
+	assert_eq!(owner.find("golf old").await.len(), 1, "a retried import posted twice");
+	drop(resumed);
+
+	// An earlier date adds only what is new.
+	let earlier = "2025-04-01";
+	let mut wider = engine(true, earlier, "").await;
+	run_import!(wider, earlier, "all");
+	assert_eq!(imported(), 10);
+	assert_eq!(owner.one("delta early").await.0, owner.one("delta late").await.0);
+	assert_eq!(owner.find("bravo one").await.len(), 1);
+	drop(wider);
+
+	// Without a double puppet: invited once the room is filled; the owner accepts.
+	yuta.put(mail(&["Archive"], "india", "india one", a, "2025-03-05T10:00:00Z"))
+		.await;
+	yuta.put(mail(&["Archive"], "india", "india two", a, "2025-03-06T10:00:00Z"))
+		.await;
+	let mut manual = engine(false, "2025-03-01", "").await;
+	run_import!(manual, "2025-03-01", "all");
+	let sync = owner.sync().await;
+	let invites: Vec<&String> = sync["rooms"]["invite"].as_object().unwrap().keys().collect();
+	assert_eq!(invites.len(), 1);
+	let india = invites[0].clone();
+	owner
+		.call(
+			Method::POST,
+			&["_matrix", "client", "v3", "join", &india],
+			Some(json!({})),
+		)
+		.await;
+	assert_eq!(owner.timeline(&india).await.len(), 2);
+	println!(
+		"without double puppet, unread notifications after accepting: {}",
+		owner.unread(&india).await
+	);
+	drop(manual);
+
+	// Throughput, with live mail and a reply arriving in the middle.
+	let archive = yuta.folder("Archive").await;
+	let bulk: serde_json::Map<String, Value> = (0..300)
+		.map(|i| {
+			let email = json!({
+				"mailboxIds": { archive.clone(): true }, "receivedAt": format!("2025-02-10T10:{:02}:{:02}Z", i / 60, i % 60),
+				"from": [{ "email": a }], "subject": format!("bulk {}", i % 100), "messageId": [format!("bulk{i}@old.example.test")],
+				"references": [format!("bulkroot{}@old.example.test", i % 100)],
+				"bodyValues": { "t": { "value": format!("bulk body {i}") } }, "textBody": [{ "partId": "t", "type": "text/plain" }],
+			});
+			(format!("m{i}"), email)
+		})
+		.collect();
+	yuta.call("Email/set", json!({ "create": bulk })).await;
+	let mut fast = engine(true, "2025-02-01", "").await;
+	fast.poll = Duration::from_secs(5);
+	fast.history_slice = Duration::from_secs(2);
+	let before = imported();
+	let started = Instant::now();
+	fast.tick().await.unwrap();
+	while imported() == before {
+		fast.tick().await.unwrap();
+	}
+	let reply = owner.say(&golf, "during import").await;
+	yuta.put(mail(&["inbox"], "juliet", "live during import", b, &now))
+		.await;
+	let asked = Instant::now();
+	let (mut sent_after, mut seen_after) = (None, None);
+	while waiting() > 0 || sent_after.is_none() || seen_after.is_none() {
+		// As in the service loop.
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		fast.tick().await.unwrap();
+		if sent_after.is_none() && state.send_state(&reply).unwrap() == Some(SendState::Sent) {
+			sent_after = Some(asked.elapsed());
+		}
+		if seen_after.is_none() && count(&db, "SELECT count(*) FROM emails WHERE headers LIKE '%\"juliet\"%'") == 1 {
+			seen_after = Some(asked.elapsed());
+		}
+		assert!(started.elapsed() < Duration::from_secs(600));
+	}
+	let total = imported() - before;
+	assert_eq!(total, 300);
+	let rate = total as f64 / started.elapsed().as_secs_f64();
+	println!(
+		"throughput: {total} emails in {:?} = {rate:.1}/s with the 1 s loop pause",
+		started.elapsed()
+	);
+	println!("during import: reply sent after {sent_after:?}, live mail bridged after {seen_after:?}");
+	assert_eq!(owner.find("live during import").await.len(), 1);
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 2);
 }

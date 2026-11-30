@@ -1,6 +1,9 @@
 //! The single worker. Syncing and sending share one task, so a sent reply is recorded
 //! before sync can see it in the mailbox. That ordering is what prevents echoes.
 
+mod history;
+mod space;
+
 use crate::{
 	config::{Account, Config},
 	digest,
@@ -96,6 +99,19 @@ impl std::fmt::Display for Setup {
 	}
 }
 
+/// Identifies a message across the ids a server may give it.
+fn fingerprint(email: &Email) -> Option<String> {
+	email
+		.message_id
+		.as_ref()
+		.map(|m| digest(&[&m.join(" "), &email.received_at, &email.size.to_string()]))
+}
+
+/// The event timestamp: the mail date for imported mail, the homeserver's clock otherwise.
+fn dated(post: Post, received: i64) -> Option<i64> {
+	(post == Post::History).then(|| received.saturating_mul(1000))
+}
+
 /// Failures that belong to one email, so retrying would stall the account forever.
 fn permanent(error: &anyhow::Error) -> bool {
 	error.downcast_ref::<Setup>().is_none()
@@ -111,10 +127,33 @@ struct Linked {
 	own: HashSet<String>,
 }
 
+/// How an email is posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Post {
+	/// New mail: dated now, with the owner in the room.
+	Live,
+	/// Imported mail: dated as the email, and quiet.
+	History,
+}
+
 #[derive(Default)]
 struct Schedule {
 	due: Option<Instant>,
 	failures: u32,
+	/// The last sync left no changes waiting.
+	caught_up: bool,
+}
+
+impl Schedule {
+	fn waiting(&self) -> bool {
+		self.due.is_some_and(|due| Instant::now() < due)
+	}
+
+	/// Exponential backoff after one more failure.
+	fn failed(&mut self, poll: Duration) -> Duration {
+		self.failures = self.failures.saturating_add(1);
+		poll.saturating_mul(1 << self.failures.min(6)).min(RETRY_CAP)
+	}
 }
 
 pub struct Engine {
@@ -124,8 +163,13 @@ pub struct Engine {
 	matrix: Matrix,
 	linked: HashMap<String, Linked>,
 	schedule: HashMap<String, Schedule>,
+	history: HashMap<String, Schedule>,
+	space: Schedule,
 	/// Time between syncs of one account.
 	pub poll: Duration,
+	/// Longest stretch of history import in one tick, after which live mail and replies get a turn.
+	/// At least one email is imported.
+	pub history_slice: Duration,
 }
 
 impl Engine {
@@ -138,6 +182,9 @@ impl Engine {
 			state,
 			linked: HashMap::new(),
 			schedule: HashMap::new(),
+			history: HashMap::new(),
+			space: Schedule::default(),
+			history_slice: Duration::from_secs(2),
 		})
 	}
 
@@ -155,12 +202,13 @@ impl Engine {
 		self.flush_notices().await?;
 		for account in self.accounts.clone() {
 			let schedule = self.schedule.entry(account.address.clone()).or_default();
-			if schedule.due.is_some_and(|due| Instant::now() < due) {
+			if schedule.waiting() {
 				continue;
 			}
 			let result = self.sync(&account).await;
 			let poll = self.poll;
 			let schedule = self.schedule.entry(account.address.clone()).or_default();
+			schedule.caught_up = matches!(result, Ok(false));
 			let wait = match result {
 				Ok(more) => {
 					schedule.failures = 0;
@@ -168,17 +216,19 @@ impl Engine {
 				}
 				Err(e) => {
 					self.linked.remove(&account.address);
-					schedule.failures = schedule.failures.saturating_add(1);
 					tracing::error!(account = %account.address, error = %format!("{e:#}"), "sync failed; will retry");
+					let backoff = schedule.failed(poll);
 					if matches!(e.downcast_ref(), Some(JmapError::Auth)) {
 						AUTH_RETRY
 					} else {
-						poll.saturating_mul(1 << schedule.failures.min(6)).min(RETRY_CAP)
+						backoff
 					}
 				}
 			};
 			schedule.due = Some(Instant::now() + wait);
 		}
+		self.import().await;
+		self.organise().await;
 		sent
 	}
 
@@ -302,30 +352,25 @@ impl Engine {
 		}
 		emails.sort_by_key(|(received, _)| *received);
 		for (received, meta) in emails {
+			// Older mail of this thread that still waits for import goes in first, to keep the room in order.
+			self.import_earlier(account, linked, boxes, &meta, received).await?;
 			// Not recorded when skipped: a draft or junked mail may still move somewhere that counts.
 			let bridged = self.state.room(account, &meta.thread_id)?.is_some();
 			let verdict = verdict(&meta, boxes, bridged);
 			if verdict == Verdict::Skip || self.state.seen(account, &meta.id)? {
 				continue;
 			}
-			let fingerprint = meta
-				.message_id
-				.as_ref()
-				.map(|m| digest(&[&m.join(" "), &meta.received_at, &meta.size.to_string()]));
+			let fingerprint = fingerprint(&meta);
 			if let Some(f) = &fingerprint
 				&& self.state.seen_fingerprint(account, f)?
 			{
 				continue;
 			}
-			match self
-				.mirror(account, linked, &meta, verdict, received, fingerprint.as_deref())
-				.await
-			{
+			match self.mirror(account, linked, &meta, verdict, received, Post::Live).await {
 				Ok(()) => {}
 				Err(e) if permanent(&e) => {
 					tracing::error!(account, email = %meta.id, error = %format!("{e:#}"), "cannot bridge email");
-					self.placeholder(account, &meta, received, fingerprint.as_deref())
-						.await?;
+					self.placeholder(account, &meta, received, Post::Live).await?;
 				}
 				Err(e) => return Err(e),
 			}
@@ -333,8 +378,10 @@ impl Engine {
 		Ok(())
 	}
 
-	/// Room of a thread, created on first use, with the owner invited (and joined when double puppeting).
-	async fn room(&self, account: &str, thread: &str, subject: &str) -> Result<String> {
+	/// Room of a thread, created on first use. Live mail needs the owner in it (invited, and joined
+	/// when double puppeting). A room made for history stays without the owner until it is filled, so
+	/// the import notifies nobody.
+	async fn room(&self, account: &str, thread: &str, subject: &str, post: Post) -> Result<String> {
 		let room = match self.state.room(account, thread)? {
 			Some(room) => room,
 			None => {
@@ -344,12 +391,23 @@ impl Engine {
 				let name = if name.is_empty() { "(no subject)".into() } else { name };
 				let topic =
 					format!("Email thread of {account}. Replies go to the sender only; !replyall includes everyone.");
-				let room = self.matrix.create_room(&alias, &name, &topic).await?;
-				self.state.add_room(account, thread, &room)?;
+				let live = post == Post::Live;
+				let room = self.matrix.create_room(&alias, &name, &topic, live).await?;
+				if live {
+					self.state.add_room(account, thread, &room)?;
+				} else {
+					self.state.add_uninvited_room(account, thread, &room)?;
+				}
 				room
 			}
 		};
-		self.ensure_owner(&room).await?;
+		if post == Post::Live {
+			if self.state.is_uninvited(&room)? {
+				self.welcome(&room).await?;
+			} else {
+				self.ensure_owner(&room).await?;
+			}
+		}
 		Ok(room)
 	}
 
@@ -431,7 +489,7 @@ impl Engine {
 		meta: &Email,
 		verdict: Verdict,
 		received: i64,
-		fingerprint: Option<&str>,
+		post: Post,
 	) -> Result<()> {
 		// Gone between listing and reading.
 		let Some(email) = linked.session.email(&meta.id).await? else {
@@ -442,7 +500,7 @@ impl Engine {
 		let outgoing =
 			verdict == Verdict::Sent || sender.as_ref().is_some_and(|s| linked.own.contains(&s.to_lowercase()));
 		let room = self
-			.room(account, &meta.thread_id, &headers.subject)
+			.room(account, &meta.thread_id, &headers.subject, post)
 			.await
 			.context(Setup)?;
 		let user = match &sender {
@@ -452,8 +510,12 @@ impl Engine {
 		let attachments = email.attachments.as_deref().unwrap_or_default();
 		let mut contents = Vec::new();
 		let rendered = mail::render(&headers, &mail::body_text(&email));
+		// Notices do not notify, so imported mail added to a room the owner is in stays quiet.
+		let quiet = post == Post::History && !self.state.is_uninvited(&room)?;
 		contents.push(if verdict == Verdict::Sent {
 			notice(format!("Sent from another mail client:\n{rendered}"))
+		} else if quiet {
+			notice(rendered)
 		} else {
 			json!({ "msgtype": "m.text", "body": rendered })
 		});
@@ -468,13 +530,14 @@ impl Engine {
 		for (index, content) in contents.into_iter().enumerate() {
 			// Stable transaction ids make a retried email idempotent on the homeserver.
 			let txn = format!("mmb-{}-{index}", digest(&[account, &meta.id]));
-			events.push(self.matrix.send(&room, &user, &txn, content).await?);
+			let ts = dated(post, received);
+			events.push(self.matrix.send(&room, &user, &txn, content, ts).await?);
 		}
 		self.state.add_email(&Record {
 			account,
 			email_id: &meta.id,
 			room_id: &room,
-			fingerprint,
+			fingerprint: fingerprint(meta).as_deref(),
 			received_at: received,
 			outgoing,
 			posted_ms: now_ms(),
@@ -483,23 +546,20 @@ impl Engine {
 		})
 	}
 
-	async fn placeholder(
-		&mut self,
-		account: &str,
-		meta: &Email,
-		received: i64,
-		fingerprint: Option<&str>,
-	) -> Result<()> {
-		let room = self.room(account, &meta.thread_id, "").await.context(Setup)?;
+	async fn placeholder(&mut self, account: &str, meta: &Email, received: i64, post: Post) -> Result<()> {
+		let room = self.room(account, &meta.thread_id, "", post).await.context(Setup)?;
 		let txn = format!("mmb-x-{}", digest(&[account, &meta.id]));
 		let body = notice("An email in this thread could not be bridged. Read it in a mail client.");
-		let event = self.matrix.send(&room, &self.matrix.bot(), &txn, body).await?;
+		let event = self
+			.matrix
+			.send(&room, &self.matrix.bot(), &txn, body, dated(post, received))
+			.await?;
 		// Counts as received with no sender, so a reply cannot silently go to an older email instead.
 		self.state.add_email(&Record {
 			account,
 			email_id: &meta.id,
 			room_id: &room,
-			fingerprint,
+			fingerprint: fingerprint(meta).as_deref(),
 			received_at: received,
 			outgoing: false,
 			posted_ms: now_ms(),
@@ -511,7 +571,11 @@ impl Engine {
 	async fn flush_notices(&self) -> Result<()> {
 		for (event_id, room, text) in self.state.pending_notices()? {
 			let txn = format!("mmb-n-{}", digest(&[&event_id, &text]));
-			match self.matrix.send(&room, &self.matrix.bot(), &txn, notice(text)).await {
+			match self
+				.matrix
+				.send(&room, &self.matrix.bot(), &txn, notice(text), None)
+				.await
+			{
 				Ok(_) => {}
 				Err(e @ MatrixError::Transient(_)) => return Err(e.into()),
 				Err(e) => tracing::error!(room, error = %e, "cannot post notice"),
@@ -656,6 +720,7 @@ mod tests {
 			sent: Some("sent".into()),
 			drafts: Some("dr".into()),
 			excluded: vec!["junk".into(), "trash".into(), "dr".into()],
+			archive: vec!["archive".into()],
 		};
 		let v = |m: &[&str], k: &[&str], bridged| verdict(&email(m, k), &boxes, bridged);
 		assert_eq!(v(&["in"], &[], false), Verdict::Received);

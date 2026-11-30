@@ -3,11 +3,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const BOT_LOCALPART: &str = "mailbot";
 pub const GHOST_PREFIX: &str = "mail_";
 
-const ALLOWED: [&str; 13] = [
+const ALLOWED: [&str; 15] = [
 	"MMB_HOMESERVER_URL",
 	"MMB_SERVER_NAME",
 	"MMB_OWNER_MXID",
@@ -21,6 +22,8 @@ const ALLOWED: [&str; 13] = [
 	"MMB_BACKFILL",
 	"MMB_POLL_SECONDS",
 	"MMB_MAX_ATTACHMENT_MB",
+	"MMB_HISTORY_SINCE",
+	"MMB_HISTORY_LIMIT",
 ];
 
 /// A value that never shows up in `Debug` output.
@@ -83,6 +86,15 @@ pub fn parse_accounts(text: &str) -> Result<Vec<Account>> {
 	Ok(accounts)
 }
 
+/// Import of older mail. Absent means off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct History {
+	/// Midnight UTC of the first day to import, in seconds since the epoch.
+	pub since: i64,
+	/// Most emails to import per account, counted over all runs.
+	pub limit: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
 	pub homeserver: Url,
@@ -90,7 +102,8 @@ pub struct Config {
 	pub owner: String,
 	pub as_token: Secret,
 	pub hs_token: Secret,
-	/// as_token of a double puppet appservice. Used only to accept room invites for the owner.
+	/// as_token of a double puppet appservice. Used only to accept room invites for the owner and
+	/// to mark imported history as read.
 	pub doublepuppet_token: Option<Secret>,
 	pub jmap: Url,
 	pub accounts_file: PathBuf,
@@ -99,6 +112,20 @@ pub struct Config {
 	pub backfill: u32,
 	pub poll: Duration,
 	pub max_attachment: usize,
+	pub history: Option<History>,
+}
+
+/// Strictly `YYYY-MM-DD`, not in the future.
+fn day(value: &str) -> Result<i64> {
+	let start = OffsetDateTime::parse(&format!("{value}T00:00:00Z"), &Rfc3339)
+		.ok()
+		.filter(|_| value.len() == 10)
+		.context("MMB_HISTORY_SINCE must be a date written YYYY-MM-DD")?;
+	ensure!(
+		start <= OffsetDateTime::now_utc(),
+		"MMB_HISTORY_SINCE must not be in the future"
+	);
+	Ok(start.unix_timestamp())
 }
 
 fn http_url(key: &str, value: &str) -> Result<Url> {
@@ -152,6 +179,22 @@ impl Config {
 			})
 			.transpose()?;
 
+		let limit = optional("MMB_HISTORY_LIMIT")
+			.map(|_| number("MMB_HISTORY_LIMIT", 1, 1, 1_000_000))
+			.transpose()?;
+		let history = optional("MMB_HISTORY_SINCE")
+			.map(|since| {
+				anyhow::Ok(History {
+					since: day(since)?,
+					limit,
+				})
+			})
+			.transpose()?;
+		ensure!(
+			history.is_some() || limit.is_none(),
+			"MMB_HISTORY_LIMIT needs MMB_HISTORY_SINCE"
+		);
+
 		Ok(Self {
 			homeserver: http_url("MMB_HOMESERVER_URL", required("MMB_HOMESERVER_URL")?)?,
 			server_name,
@@ -169,6 +212,7 @@ impl Config {
 			backfill: number("MMB_BACKFILL", 0, 0, 50)?,
 			poll: Duration::from_secs(number("MMB_POLL_SECONDS", 15, 5, 3600)?.into()),
 			max_attachment: usize::try_from(number("MMB_MAX_ATTACHMENT_MB", 20, 0, 90)?)? * 1024 * 1024,
+			history,
 		})
 	}
 
@@ -216,6 +260,15 @@ mod tests {
 		let c = Config::from_vars(base()).unwrap();
 		assert_eq!((c.backfill, c.poll.as_secs()), (0, 15));
 		assert_eq!(c.doublepuppet_token, None);
+		assert_eq!(c.history, None);
+		let since = with("MMB_HISTORY_SINCE", "1970-01-02").unwrap().history;
+		assert_eq!(
+			since,
+			Some(History {
+				since: 86_400,
+				limit: None
+			})
+		);
 		assert!(c.is_bridge_user("@mail_a=40b.c:droak.sh"));
 		assert!(c.is_bridge_user("@mailbot:droak.sh"));
 		assert!(!c.is_bridge_user("@me:droak.sh"));
@@ -241,10 +294,25 @@ mod tests {
 			("MMB_JMAP_URL", "http://stalwart:8080/jmap"),
 			("MMB_JMAP_URL", "http://u:p@stalwart:8080"),
 			("MMB_LISTEN", "29330"),
+			("MMB_HISTORY_SINCE", "2026-5-30"),
+			("MMB_HISTORY_SINCE", "30-05-2026"),
+			("MMB_HISTORY_SINCE", "2026-02-30"),
+			("MMB_HISTORY_SINCE", "2026-05-30T00:00:00Z"),
+			("MMB_HISTORY_SINCE", "9999-01-01"),
+			("MMB_HISTORY_SINCE", "yesterday"),
+			// A cap alone would look like an import that does nothing.
+			("MMB_HISTORY_LIMIT", "50"),
+			("MMB_HISTORY_SINC", "2026-05-30"),
 		] {
 			assert!(with(key, value).is_err(), "{key}={value}");
 		}
 		assert!(Config::from_vars(Vec::new()).is_err());
+		for limit in ["0", "-1", "many", "1000001"] {
+			let mut vars = base();
+			vars.push(("MMB_HISTORY_SINCE".into(), "2026-05-30".into()));
+			vars.push(("MMB_HISTORY_LIMIT".into(), limit.into()));
+			assert!(Config::from_vars(vars).is_err(), "{limit}");
+		}
 	}
 
 	#[test]

@@ -117,6 +117,9 @@ pub struct Mailboxes {
 	pub drafts: Option<String>,
 	/// Junk, Trash and Drafts.
 	pub excluded: Vec<String>,
+	/// Folders with the archive role, and a top-level folder named "Archive" that has no role.
+	/// Only history import reads them.
+	pub archive: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -234,6 +237,36 @@ fn error_type(value: &Value) -> String {
 		.filter(char::is_ascii_alphanumeric)
 		.take(40)
 		.collect()
+}
+
+fn classify_mailboxes(list: &[Value]) -> Result<Mailboxes> {
+	let mut boxes = Mailboxes::default();
+	for mailbox in list {
+		let id = text(&mailbox["id"], "mailbox id")?;
+		match mailbox["role"].as_str() {
+			Some("inbox") => boxes.inbox = id,
+			Some("sent") => boxes.sent = Some(id),
+			Some("drafts") => {
+				boxes.drafts = Some(id.clone());
+				boxes.excluded.push(id);
+			}
+			Some("junk" | "trash") => boxes.excluded.push(id),
+			Some("archive") => boxes.archive.push(id),
+			// Mail copied in over IMAP can create the folder without a role.
+			None if mailbox["parentId"].is_null()
+				&& mailbox["name"]
+					.as_str()
+					.is_some_and(|n| n.eq_ignore_ascii_case("archive")) =>
+			{
+				boxes.archive.push(id);
+			}
+			_ => {}
+		}
+	}
+	if boxes.inbox.is_empty() {
+		return Err(failed("account has no inbox"));
+	}
+	Ok(boxes)
 }
 
 /// Reads the outcome of the send request. Everything that is not clearly one thing is `Unknown`.
@@ -391,26 +424,12 @@ impl Session {
 
 	pub async fn mailboxes(&self) -> Result<Mailboxes> {
 		let result = self
-			.call("Mailbox/get", json!({ "ids": null, "properties": ["id", "role"] }))
+			.call(
+				"Mailbox/get",
+				json!({ "ids": null, "properties": ["id", "role", "name", "parentId"] }),
+			)
 			.await?;
-		let mut boxes = Mailboxes::default();
-		for mailbox in result["list"].as_array().into_iter().flatten() {
-			let id = text(&mailbox["id"], "mailbox id")?;
-			match mailbox["role"].as_str() {
-				Some("inbox") => boxes.inbox = id,
-				Some("sent") => boxes.sent = Some(id),
-				Some("drafts") => {
-					boxes.drafts = Some(id.clone());
-					boxes.excluded.push(id);
-				}
-				Some("junk" | "trash") => boxes.excluded.push(id),
-				_ => {}
-			}
-		}
-		if boxes.inbox.is_empty() {
-			return Err(failed("account has no inbox"));
-		}
-		Ok(boxes)
+		classify_mailboxes(result["list"].as_array().map_or(&[][..], Vec::as_slice))
 	}
 
 	pub async fn identities(&self) -> Result<Vec<Identity>> {
@@ -454,6 +473,35 @@ impl Session {
 			has_more,
 			ids,
 		})
+	}
+
+	/// Ids in one mailbox received at or after `after` and before `before`, oldest first.
+	pub async fn query_window(&self, mailbox: &str, after: &str, before: &str, position: usize) -> Result<Vec<String>> {
+		let args = json!({
+			"filter": { "inMailbox": mailbox, "after": after, "before": before },
+			"sort": [{ "property": "receivedAt", "isAscending": true }],
+			"position": position,
+			"limit": PAGE,
+		});
+		let result = self.call("Email/query", args).await?;
+		parse(result["ids"].clone(), "id list")
+	}
+
+	/// Metadata and From of up to [`PAGE`] emails, plus the number of unreadable ones. Each is parsed
+	/// on its own, so one odd email cannot stop a history import.
+	pub async fn history_metadata(&self, ids: &[String]) -> Result<(Vec<Email>, usize)> {
+		let properties: Vec<&str> = META.iter().copied().chain(["from"]).collect();
+		let result = self
+			.call("Email/get", json!({ "ids": ids, "properties": properties }))
+			.await?;
+		let list: Vec<Value> = parse(result["list"].clone(), "email list")?;
+		let total = list.len();
+		let emails: Vec<Email> = list
+			.into_iter()
+			.filter_map(|e| serde_json::from_value(e).ok())
+			.collect();
+		let unreadable = total - emails.len();
+		Ok((emails, unreadable))
 	}
 
 	/// Ids received at or after `after` (a UTCDate), oldest first, optionally in one mailbox and newest first.
@@ -628,6 +676,23 @@ mod tests {
 		for bad in ["", "a/b", "a?x", "..", "a b"] {
 			assert!(!valid_id(bad), "{bad}");
 		}
+	}
+
+	#[test]
+	fn archive_folder_by_role_or_name() {
+		let boxes = classify_mailboxes(&[
+			json!({"id": "in", "role": "inbox", "name": "Inbox"}),
+			json!({"id": "role", "role": "archive", "name": "Old"}),
+			json!({"id": "named", "role": null, "name": "Archive", "parentId": null}),
+			json!({"id": "nested", "role": null, "name": "Archive", "parentId": "named"}),
+			json!({"id": "other", "role": null, "name": "Archived stuff"}),
+			// A role wins over the name.
+			json!({"id": "bin", "role": "trash", "name": "Archive"}),
+		])
+		.unwrap();
+		assert_eq!(boxes.archive, ["role", "named"]);
+		assert_eq!(boxes.excluded, ["bin"]);
+		assert!(classify_mailboxes(&[json!({"id": "a", "name": "Archive"})]).is_err());
 	}
 
 	fn run(responses: Value) -> Submission {

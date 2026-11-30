@@ -133,18 +133,46 @@ impl Matrix {
 	}
 
 	/// Creates a thread room, or returns the one already holding its alias (crash between create and save).
-	pub async fn create_room(&self, alias: &str, name: &str, topic: &str) -> Result<String> {
+	pub async fn create_room(&self, alias: &str, name: &str, topic: &str, invite_owner: bool) -> Result<String> {
+		let invite: &[&String] = if invite_owner { &[&self.config.owner] } else { &[] };
+		self.create(
+			alias,
+			json!({
+				"preset": "private_chat",
+				"room_alias_name": alias,
+				"name": name,
+				"topic": topic,
+				"invite": invite,
+				// Only the bot may invite, so nobody else ends up reading the mail. The default level also
+				// keeps the owner from enabling encryption by accident.
+				"power_level_content_override": { "invite": 50 },
+			}),
+		)
+		.await
+	}
+
+	/// Creates the space, or returns the one already holding its alias. Only the bot can invite to it,
+	/// change it or post in it.
+	pub async fn create_space(&self, alias: &str) -> Result<String> {
+		self.create(
+			alias,
+			json!({
+				"preset": "private_chat",
+				"creation_content": { "type": "m.space" },
+				"room_alias_name": alias,
+				"name": "Email",
+				"topic": "Email threads",
+				"power_level_content_override": {
+					"events_default": 100, "state_default": 100,
+					"invite": 100, "kick": 100, "ban": 100, "redact": 100,
+				},
+			}),
+		)
+		.await
+	}
+
+	async fn create(&self, alias: &str, body: Value) -> Result<String> {
 		let bot = self.bot();
-		let body = json!({
-			"preset": "private_chat",
-			"room_alias_name": alias,
-			"name": name,
-			"topic": topic,
-			"invite": [self.config.owner],
-			// Only the bot may invite, so nobody else ends up reading the mail. The default level also
-			// keeps the owner from enabling encryption by accident.
-			"power_level_content_override": { "invite": 50 },
-		});
 		let request = self.request(Method::POST, &["_matrix", "client", "v3", "createRoom"], &bot)?;
 		match Self::string_field(request.json(&body), "room_id").await {
 			Err(MatrixError::Refused { errcode, .. }) if errcode == "M_ROOM_IN_USE" => {
@@ -154,6 +182,41 @@ impl Matrix {
 			}
 			other => other,
 		}
+	}
+
+	/// Sets a state event as the bot.
+	pub async fn set_state(&self, room: &str, kind: &str, key: &str, content: Value) -> Result<()> {
+		let path = ["_matrix", "client", "v3", "rooms", room, "state", kind, key];
+		let request = self.request(Method::PUT, &path, &self.bot())?;
+		Self::run(request.json(&content)).await?;
+		Ok(())
+	}
+
+	/// True if the owner has notifications waiting in the room. Needs the double puppet.
+	pub async fn has_unread(&self, room: &str) -> Result<bool> {
+		let filter = json!({
+			"room": { "rooms": [room], "timeline": { "limit": 1 }, "state": { "lazy_load_members": true } },
+			"presence": { "types": [] },
+		});
+		let path = ["_matrix", "client", "v3", "sync"];
+		let request = self.request(Method::GET, &path, &self.config.owner)?.query(&[
+			("filter", filter.to_string().as_str()),
+			("timeout", "0"),
+			// Looking must not show the owner as online.
+			("set_presence", "offline"),
+		]);
+		let value: Value = Self::run(request).await?.json().await.map_err(transient)?;
+		let count = &value["rooms"]["join"][room]["unread_notifications"]["notification_count"];
+		Ok(count.as_u64().is_some_and(|n| n > 0))
+	}
+
+	/// Moves the owner's read position to `event`. Needs the double puppet; posts nothing.
+	pub async fn mark_read(&self, room: &str, event: &str) -> Result<()> {
+		let path = ["_matrix", "client", "v3", "rooms", room, "read_markers"];
+		let request = self.request(Method::POST, &path, &self.config.owner)?;
+		let body = json!({ "m.fully_read": event, "m.read.private": event });
+		Self::run(request.json(&body)).await?;
+		Ok(())
 	}
 
 	pub async fn invite(&self, room: &str, user: &str) -> Result<()> {
@@ -172,12 +235,16 @@ impl Matrix {
 		Ok(())
 	}
 
-	/// Sends `m.room.message`. A repeated `txn` is deduplicated by the homeserver.
-	pub async fn send(&self, room: &str, user: &str, txn: &str, mut content: Value) -> Result<String> {
+	/// Sends `m.room.message`. A repeated `txn` is deduplicated by the homeserver. `ts` (milliseconds)
+	/// dates the event in the past, which the appservice API allows.
+	pub async fn send(&self, room: &str, user: &str, txn: &str, mut content: Value, ts: Option<i64>) -> Result<String> {
 		// Text from email must never ping anyone, `@room` included.
 		content["m.mentions"] = json!({});
 		let path = ["_matrix", "client", "v3", "rooms", room, "send", "m.room.message", txn];
-		let request = self.request(Method::PUT, &path, user)?.json(&content);
+		let mut request = self.request(Method::PUT, &path, user)?.json(&content);
+		if let Some(ts) = ts {
+			request = request.query(&[("ts", ts)]);
+		}
 		Self::string_field(request, "event_id").await
 	}
 

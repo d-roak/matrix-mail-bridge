@@ -8,14 +8,25 @@ Single user by design: one Matrix owner, any number of that owner's mailboxes.
 
 | Mail side | Matrix side |
 | --- | --- |
-| A JMAP thread | One room, named after the subject. Only the owner is invited. |
+| A JMAP thread | One room, named after the subject. The owner is the only person invited; sender ghosts join it. |
 | A sender address | One ghost, `@mail_<address>`. Its display name is the address. |
 | New Inbox mail | Plain text message with From, To, Cc, Subject, then the body. |
 | Attachments | Files in the room, up to 10 per email and 20 MiB each. |
 | Mail sent from another client, in a bridged thread | A notice from `@mailbot`. |
-| Junk, Trash, Drafts, other folders | Not bridged. |
+| Junk, Trash, Drafts, other folders | Not bridged. Archive is read only by history import. |
+| All thread rooms | Listed in one Matrix space named "Email". |
 
 Only mail received after the account's first start is copied. `MMB_BACKFILL` (0 to 50, default 0) adds that many of the newest Inbox emails on the first run.
+
+## History import
+
+Off by default. Set `MMB_HISTORY_SINCE=2026-05-30` (UTC date) to import older mail from Inbox, Archive and Sent. `MMB_HISTORY_LIMIT` caps the number of emails per account, counted over all runs. Raise or remove it and restart to continue.
+
+- Whole threads only, newest first, so a capped run can stop short of the limit. A thread longer than the room left is passed over.
+- Threads with no received mail are skipped. Junk, Trash and Drafts are excluded.
+- Events carry the mail date. A room is shown to you once it is filled, and is marked read through the double puppet. Without it you get an invite per room and unread counts.
+- Runs in slices of about 2 seconds between live syncs. Progress is logged as counts.
+- Import never sends mail. A plain reply still targets the latest received sender by mail date, among messages that were in the room when you wrote.
 
 ## Replying
 
@@ -32,9 +43,9 @@ Refused with a notice: encrypted events, files and images, edits, deletions, rea
 
 ## Deploy
 
-On the mail/Matrix host, as root. Nothing here has been run on the server.
+On the mail/Matrix host, as root.
 
-1. Create an app password for `yuta@droak.sh` in Stalwart. It needs JMAP mail and submission access.
+1. Create an app password for `me@droak.sh` in Stalwart. It needs JMAP mail and submission access.
 2. Copy this repository to `/opt/matrix/mailbridge/src`.
 3. Tokens, registration and accounts:
 
@@ -60,14 +71,21 @@ On the mail/Matrix host, as root. Nothing here has been run on the server.
 
 Name the services in `up`. A bare `docker compose up -d` also starts Telegram, which may still lack API keys.
 
-To add `me@droak.sh`, append a line to the accounts file and restart `mailbridge`. It gets its own first-start cutoff, so imported history stays out.
+To add another mailbox, append a line to the accounts file and restart `mailbridge`. It gets its own first-start cutoff, so imported history stays out.
 
 ## Settings
 
 See `.env.example`. Unknown `MMB_` variables, out-of-range values and malformed account lines stop the bridge at startup.
 
-## Limits
+## Limitations
 
+- New and young. No independent security review, no `cargo audit`, no release.
+- Tested end to end only against throwaway Stalwart v1.2.1 and Tuwunel v2.1.0. No other JMAP server or homeserver has been tried, and delivery to outside domains is untested.
+- One Matrix owner. No multi-user setup.
+- No encrypted rooms.
+- At most 10 replies wait in the queue.
+- History import scans the whole window in one step each time its settings change. Replies wait during the scan.
+- No license yet.
 - Polls every 15 seconds. No JMAP push.
 - Only Inbox and Sent count. Mail that a Sieve rule files elsewhere is not bridged.
 - Plain text only. HTML loses layout and images; link targets are printed after the link text.
@@ -97,13 +115,29 @@ See `.env.example`. Unknown `MMB_` variables, out-of-range values and malformed 
 - Logs hold account addresses, room ids and error types. No bodies, subjects or secrets. The state database stores headers (addresses, subjects) and, until it is sent, the text of a pending reply.
 - Container: uid 65532, read-only root, no capabilities.
 
-## Alternatives
+## Comparison
 
-Checked on 2026-11-27 from their repository pages; none were tried.
+Read from each project's source on 2026-11-27. None of the alternatives was run. "Unknown" means we found no answer.
 
-- [jmap-matrix-bridge](https://github.com/palebluebytes/jmap-matrix-bridge) (Rust, Apache-2.0/MIT). The closest match, with more features: JMAP push, outbound attachments, read-state sync, spaces. It retries failed sends from a durable queue. Consider it before extending this one. This bridge differs mainly in sender-only replies by default, no automatic resend, and a much smaller surface.
-- [matrimail](https://github.com/moiri-gamboni/matrimail) (Go, mautrix bridgev2, AGPL-3.0). IMAP-based, one room per thread, can compose new mail from Matrix.
-- [postmoogle](https://github.com/etkecc/postmoogle) (Go, AGPL-3.0). Is its own SMTP server with one room per mailbox, so it would replace part of Stalwart rather than read from it.
+| | matrix-mail-bridge | [jmap-matrix-bridge](https://github.com/palebluebytes/jmap-matrix-bridge) | [matrimail](https://github.com/Leicas/matrimail) | [postmoogle](https://github.com/etkecc/postmoogle) |
+| --- | --- | --- | --- | --- |
+| Language | Rust | Rust | Go (mautrix bridgev2) | Go |
+| License | none yet | MIT or Apache-2.0 | AGPL-3.0 | AGPL-3.0 |
+| Mail protocol | JMAP | JMAP | IMAP and SMTP, or Gmail API | its own SMTP server |
+| Rooms | per thread | per thread, in a space | per thread | per mailbox |
+| Users | one owner, several mailboxes | multi-user | several accounts per user | multi-user |
+| Start a new mail | no | yes | yes | yes |
+| Default reply goes to | sender of one email | the room's contact | everyone (reply-all) | everyone (reply-all) |
+| Send attachments | no | yes (files, images) | yes | no |
+| Receive attachments | yes | yes | yes | yes |
+| HTML mail | plain text | plain, links or rich | formatted | formatted |
+| New mail arrives by | 15 s polling | JMAP push | IMAP IDLE, or 30 s polling for Gmail | SMTP delivery |
+| Read state sync | no | both ways | unknown | no |
+| Encrypted rooms | no | no | claimed in its README | yes |
+| Failed sends | retried only before submission, never submitted twice | durable queue, 10 attempts | reported in the room | queued for temporary errors |
+| Latest release | none | v0.5.9 (2026-09-30) | v1.9.3 (2026-06-03) | v0.9.31 (2026-04-25) |
+
+If you want features, start with jmap-matrix-bridge (JMAP) or matrimail (IMAP). postmoogle receives mail itself, so it replaces part of a mail server. This bridge is for one person who wants replies narrow by default, no automatic resend and a small surface.
 
 ## Development
 

@@ -153,11 +153,8 @@ fn intake(app: &App, raw: Value) -> anyhow::Result<()> {
 	if app.config.is_bridge_user(&event.sender) {
 		return Ok(());
 	}
-	let Some(account) = app.state.account_of_room(&event.room_id)? else {
-		return Ok(());
-	};
 	if let Some(target) = &event.state_key {
-		// The owner leaving means the next email has to invite them again.
+		// The owner leaving a room or the space means the next email has to invite them again.
 		if event.kind == "m.room.member"
 			&& *target == app.config.owner
 			&& matches!(event.content["membership"].as_str(), Some("leave" | "ban"))
@@ -166,6 +163,10 @@ fn intake(app: &App, raw: Value) -> anyhow::Result<()> {
 		}
 		return Ok(());
 	}
+	// Only thread rooms take replies; the space is not one.
+	let Some(account) = app.state.account_of_room(&event.room_id)? else {
+		return Ok(());
+	};
 	// Nobody but the owner can make a mailbox send.
 	if event.sender != app.config.owner {
 		tracing::warn!(room = %event.room_id, sender = %event.sender, "refusing event from non-owner");

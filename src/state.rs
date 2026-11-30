@@ -4,7 +4,7 @@
 use crate::{appservice::Intake, mail::Headers};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{path::Path, sync::Mutex, sync::MutexGuard, sync::PoisonError};
+use std::{collections::HashSet, path::Path, sync::Mutex, sync::MutexGuard, sync::PoisonError};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -50,6 +50,21 @@ CREATE TABLE IF NOT EXISTS outbox (
 	notice TEXT,
 	CHECK (state <> 'queued' OR target IS NOT NULL)
 ) STRICT;
+-- Rooms already listed in the space.
+CREATE TABLE IF NOT EXISTS spaced (room_id TEXT PRIMARY KEY) STRICT;
+-- Rooms made by history import that the owner is not invited to until their history is in.
+CREATE TABLE IF NOT EXISTS uninvited (room_id TEXT PRIMARY KEY) STRICT;
+-- Emails chosen for history import. `done` rows count against the limit.
+CREATE TABLE IF NOT EXISTS history (
+	account TEXT NOT NULL,
+	email_id TEXT NOT NULL,
+	thread_id TEXT NOT NULL,
+	received_at INTEGER NOT NULL,
+	done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+	attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+	PRIMARY KEY (account, email_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS history_by_thread ON history (account, thread_id);
 ";
 
 /// Pending replies beyond this are refused.
@@ -99,6 +114,16 @@ pub struct Outgoing {
 	pub ts_ms: i64,
 }
 
+/// An email waiting to be imported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+	pub email_id: String,
+	pub thread_id: String,
+	pub received_at: i64,
+	/// Failed tries of its thread.
+	pub attempts: i64,
+}
+
 /// A bridged email and the Matrix events that show it.
 #[derive(Debug, Clone)]
 pub struct Record<'a> {
@@ -130,6 +155,11 @@ fn insert(conn: &Connection, r: &Record<'_>) -> Result<()> {
 	for event in r.events {
 		conn.execute("INSERT INTO events VALUES (?1, ?2, ?3)", [event, r.account, r.email_id])?;
 	}
+	// In the same transaction, so a crash cannot leave an imported email waiting or uncounted.
+	conn.execute(
+		"UPDATE history SET done = 1 WHERE account = ?1 AND email_id = ?2",
+		[r.account, r.email_id],
+	)?;
 	Ok(())
 }
 
@@ -405,6 +435,172 @@ impl State {
 		Ok(())
 	}
 
+	/// Records the room of a thread that history import made.
+	pub fn add_uninvited_room(&self, account: &str, thread_id: &str, room_id: &str) -> Result<()> {
+		let mut db = self.db();
+		let tx = db.transaction()?;
+		tx.execute(
+			"INSERT OR IGNORE INTO rooms VALUES (?1, ?2, ?3)",
+			[account, thread_id, room_id],
+		)?;
+		tx.execute("INSERT OR IGNORE INTO uninvited VALUES (?1)", [room_id])?;
+		tx.commit()?;
+		Ok(())
+	}
+
+	pub fn is_uninvited(&self, room_id: &str) -> Result<bool> {
+		self.exists("SELECT EXISTS (SELECT 1 FROM uninvited WHERE room_id = ?1)", [room_id])
+	}
+
+	pub fn set_invited(&self, room_id: &str) -> Result<()> {
+		self.db()
+			.execute("DELETE FROM uninvited WHERE room_id = ?1", [room_id])?;
+		Ok(())
+	}
+
+	/// Uninvited rooms whose history is complete, or all of them when `all` is set (import turned off).
+	pub fn rooms_to_invite(&self, all: bool) -> Result<Vec<String>> {
+		self.strings(
+			"SELECT room_id FROM uninvited u WHERE ?1 OR NOT EXISTS (\
+			 SELECT 1 FROM rooms r JOIN history h USING (account, thread_id) \
+			 WHERE r.room_id = u.room_id AND h.done = 0) ORDER BY u.rowid",
+			[all],
+		)
+	}
+
+	/// The most recently posted bridged event of a room.
+	pub fn last_event(&self, room_id: &str) -> Result<Option<String>> {
+		Ok(self
+			.db()
+			.query_row(
+				"SELECT v.event_id FROM events v JOIN emails e USING (account, email_id) \
+				 WHERE e.room_id = ?1 ORDER BY v.rowid DESC LIMIT 1",
+				[room_id],
+				|r| r.get(0),
+			)
+			.optional()?)
+	}
+
+	/// Up to `limit` rooms the owner knows about that the space does not list yet.
+	pub fn rooms_outside_space(&self, limit: u32) -> Result<Vec<String>> {
+		self.strings(
+			"SELECT DISTINCT room_id FROM rooms WHERE room_id NOT IN (SELECT room_id FROM spaced) \
+			 AND room_id NOT IN (SELECT room_id FROM uninvited) LIMIT ?1",
+			[limit],
+		)
+	}
+
+	pub fn set_spaced(&self, room_id: &str) -> Result<()> {
+		self.db()
+			.execute("INSERT OR IGNORE INTO spaced VALUES (?1)", [room_id])?;
+		Ok(())
+	}
+
+	fn strings(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<String>> {
+		let db = self.db();
+		let mut stmt = db.prepare(sql)?;
+		let rows = stmt.query_map(args, |r| r.get(0))?.collect::<Result<_, _>>()?;
+		Ok(rows)
+	}
+
+	/// Replaces the import plan. Threads already partly imported keep their waiting emails; other
+	/// waiting emails are dropped. `choose` gets the number of emails that count against the limit
+	/// and the ids still listed, and returns what to add. The plan and its `key` are saved together.
+	pub fn replan(
+		&self,
+		account: &str,
+		key: &str,
+		choose: impl FnOnce(usize, &HashSet<String>) -> Vec<Pending>,
+	) -> Result<usize> {
+		let mut db = self.db();
+		let tx = db.transaction()?;
+		tx.execute(
+			"DELETE FROM history WHERE account = ?1 AND done = 0 AND thread_id NOT IN \
+			 (SELECT thread_id FROM history WHERE account = ?1 AND done = 1)",
+			[account],
+		)?;
+		let listed: HashSet<String> = tx
+			.prepare("SELECT email_id FROM history WHERE account = ?1")?
+			.query_map([account], |r| r.get(0))?
+			.collect::<Result<_, _>>()?;
+		let chosen = choose(listed.len(), &listed);
+		for p in &chosen {
+			tx.execute(
+				"INSERT INTO history (account, email_id, thread_id, received_at) VALUES (?1, ?2, ?3, ?4)",
+				params![account, p.email_id, p.thread_id, p.received_at],
+			)?;
+		}
+		tx.execute(
+			"INSERT INTO meta VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
+			[&format!("history:{account}"), key],
+		)?;
+		tx.commit()?;
+		Ok(chosen.len())
+	}
+
+	/// The next email to import: threads with fewer failures first, then the thread whose newest
+	/// waiting mail is oldest, and inside a thread the oldest email. Homeservers order room lists by
+	/// arrival, so the newest thread goes in last and ends up on top.
+	pub fn next_history(&self, account: &str) -> Result<Option<Pending>> {
+		self.pending(
+			"SELECT email_id, thread_id, received_at, attempts FROM history h WHERE account = ?1 AND done = 0 \
+			 ORDER BY attempts, (SELECT max(received_at) FROM history t WHERE t.account = h.account \
+			 AND t.thread_id = h.thread_id AND t.done = 0), thread_id, received_at, email_id LIMIT 1",
+			[account],
+		)
+	}
+
+	/// The oldest waiting email of a thread received before `before`.
+	pub fn earlier_history(&self, account: &str, thread_id: &str, before: i64) -> Result<Option<Pending>> {
+		self.pending(
+			"SELECT email_id, thread_id, received_at, attempts FROM history WHERE account = ?1 AND thread_id = ?2 \
+			 AND done = 0 AND received_at < ?3 ORDER BY received_at, email_id LIMIT 1",
+			params![account, thread_id, before],
+		)
+	}
+
+	fn pending(&self, sql: &str, args: impl rusqlite::Params) -> Result<Option<Pending>> {
+		Ok(self
+			.db()
+			.query_row(sql, args, |r| {
+				Ok(Pending {
+					email_id: r.get(0)?,
+					thread_id: r.get(1)?,
+					received_at: r.get(2)?,
+					attempts: r.get(3)?,
+				})
+			})
+			.optional()?)
+	}
+
+	/// Takes an email out of the plan: it is gone, excluded by now, or a copy of a bridged one.
+	pub fn drop_history(&self, account: &str, email_id: &str) -> Result<()> {
+		self.db().execute(
+			"DELETE FROM history WHERE account = ?1 AND email_id = ?2 AND done = 0",
+			[account, email_id],
+		)?;
+		Ok(())
+	}
+
+	/// Moves a thread behind all threads that failed less often, keeping its own order.
+	pub fn defer_history(&self, account: &str, thread_id: &str) -> Result<()> {
+		self.db().execute(
+			"UPDATE history SET attempts = attempts + 1 WHERE account = ?1 AND thread_id = ?2 AND done = 0",
+			[account, thread_id],
+		)?;
+		Ok(())
+	}
+
+	/// (imported, waiting) emails of an account.
+	pub fn history_counts(&self, account: &str) -> Result<(i64, i64)> {
+		Ok(self.db().query_row(
+			"SELECT count(*) FILTER (WHERE done = 1), count(*) FILTER (WHERE done = 0) \
+			 FROM history WHERE account = ?1",
+			[account],
+			|r| Ok((r.get(0)?, r.get(1)?)),
+		)?)
+	}
+
 	/// (event id, room id, text) of notices still to be posted.
 	pub fn pending_notices(&self) -> Result<Vec<(String, String, String)>> {
 		let db = self.db();
@@ -483,6 +679,78 @@ mod tests {
 		assert_eq!(target(&s, "$4", 900, Some("$nothing")), None);
 		assert_eq!(target(&s, "$5", 50, None), None);
 		assert_eq!(s.send_state("$4").unwrap(), Some(SendState::Failed));
+	}
+
+	#[test]
+	fn imported_mail_cannot_redirect_a_reply() {
+		let s = state();
+		add(&s, "live", 100, false, 1_000);
+		let intake = Intake::Reply {
+			text: "x".into(),
+			reply_all: false,
+			in_reply_to: None,
+		};
+		s.enqueue("$queued", "!r", "a@x.test", 2_000, &intake).unwrap();
+		// Inserted later: older mail, own mail, and mail newer by date that the owner had not seen.
+		add(&s, "old", 50, false, 3_000);
+		add(&s, "mine", 500, true, 3_000);
+		add(&s, "unseen", 600, false, 3_000);
+		assert_eq!(s.next_queued().unwrap().unwrap().target, "live");
+		s.finish("$queued", SendState::Failed, "x").unwrap();
+		// A late transaction for a message written before the import.
+		assert_eq!(target(&s, "$late", 2_000, None).as_deref(), Some("live"));
+		// Mail date decides, not the order of insertion.
+		add(&s, "older still", 10, false, 3_500);
+		assert_eq!(target(&s, "$after", 4_000, None).as_deref(), Some("unseen"));
+	}
+
+	#[test]
+	fn a_database_from_before_history_upgrades_in_place() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("old.db");
+		{
+			let s = State::open(&path).unwrap();
+			s.add_room("a@x.test", "t", "!r").unwrap();
+			add(&s, "first", 1, false, 100);
+			s.db()
+				.execute_batch("DROP TABLE history; DROP TABLE spaced; DROP TABLE uninvited;")
+				.unwrap();
+		}
+		let s = State::open(&path).unwrap();
+		assert!(s.seen("a@x.test", "first").unwrap());
+		assert_eq!(s.rooms_outside_space(10).unwrap(), ["!r"]);
+		assert_eq!(s.history_counts("a@x.test").unwrap(), (0, 0));
+	}
+
+	#[test]
+	fn history_order_and_failures() {
+		let s = state();
+		let p = |id: &str, thread: &str, at: i64| Pending {
+			email_id: id.into(),
+			thread_id: thread.into(),
+			received_at: at,
+			attempts: 0,
+		};
+		let plan = vec![p("a1", "a", 1), p("a2", "a", 9), p("b1", "b", 5), p("b2", "b", 6)];
+		assert_eq!(s.replan("a@x.test", "k", |_, _| plan).unwrap(), 4);
+		let next = || s.next_history("a@x.test").unwrap().unwrap().email_id;
+		assert_eq!(next(), "b1", "older thread first, so the newest arrives last");
+		s.defer_history("a@x.test", "b").unwrap();
+		assert_eq!(next(), "a1", "a failing thread must not block the others");
+		s.defer_history("a@x.test", "a").unwrap();
+		assert_eq!(next(), "b1", "a failed thread keeps its own order");
+		add(&s, "b1", 5, false, 1);
+		assert_eq!(next(), "b2");
+		assert_eq!(s.history_counts("a@x.test").unwrap(), (1, 3));
+		// A new plan keeps what is left of a started thread and drops unstarted ones.
+		s.replan("a@x.test", "k2", |counted, listed| {
+			assert_eq!(counted, 2);
+			assert!(listed.contains("b2") && !listed.contains("a1"));
+			Vec::new()
+		})
+		.unwrap();
+		assert_eq!(s.history_counts("a@x.test").unwrap(), (1, 1));
+		assert_eq!(s.meta("history:a@x.test").unwrap().as_deref(), Some("k2"));
 	}
 
 	#[test]
