@@ -13,7 +13,7 @@ use crate::{
 	mail::{self, Headers},
 	matrix::{Matrix, MatrixError},
 	now_ms,
-	state::{Outgoing, Record, SendState, State},
+	state::{Arrival, Outgoing, Record, SendState, State},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -101,6 +101,12 @@ impl std::fmt::Display for Setup {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str("cannot prepare the Matrix room")
 	}
+}
+
+/// Only new mail from someone else can join a room it was not threaded into. Imported mail keeps
+/// the grouping of whole threads, and the owner's own mail follows the thread it answers.
+fn may_join(post: Post, verdict: Verdict, outgoing: bool) -> bool {
+	post == Post::Live && verdict == Verdict::Received && !outgoing
 }
 
 /// Identifies a message across the ids a server may give it.
@@ -555,6 +561,22 @@ impl Engine {
 		let sender = headers.from.first().and_then(|a| a.email.clone());
 		let outgoing =
 			verdict == Verdict::Sent || sender.as_ref().is_some_and(|s| linked.own.contains(&s.to_lowercase()));
+		if may_join(post, verdict, outgoing)
+			&& let Some(sender) = &sender
+			&& self.state.room(account, &meta.thread_id)?.is_none()
+		{
+			let arrival = Arrival {
+				account,
+				thread_id: &meta.thread_id,
+				sender,
+				subject: &headers.subject,
+				received_at: received,
+				headerless: email.headerless(),
+			};
+			if let Some(room) = self.state.join_room(&arrival)? {
+				tracing::info!(account, thread = %meta.thread_id, %room, "mail without threading headers joins an existing room");
+			}
+		}
 		let room = self
 			.room(account, &meta.thread_id, &headers.subject, post)
 			.await
@@ -755,6 +777,14 @@ impl Engine {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_live_mail_from_others_joins_a_room() {
+		assert!(may_join(Post::Live, Verdict::Received, false));
+		assert!(!may_join(Post::History, Verdict::Received, false));
+		assert!(!may_join(Post::Live, Verdict::Sent, false));
+		assert!(!may_join(Post::Live, Verdict::Received, true));
+	}
 
 	fn email(mailboxes: &[&str], keywords: &[&str]) -> Email {
 		let set = |all: &[&str]| {

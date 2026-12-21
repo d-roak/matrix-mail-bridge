@@ -140,6 +140,25 @@ impl Headers {
 	}
 }
 
+/// A subject with the reply and forward prefixes (`Re:`, `Fwd:`, `FW:`, `AW:`, repeated, any case)
+/// and extra whitespace removed, lowercased. Two mails of one conversation share it.
+#[must_use]
+pub fn normalize_subject(subject: &str) -> String {
+	let mut rest = subject.trim();
+	loop {
+		let stripped = ["re:", "fwd:", "fw:", "aw:"].iter().find_map(|prefix| {
+			rest.get(..prefix.len())
+				.filter(|head| head.eq_ignore_ascii_case(prefix))
+				.map(|_| rest[prefix.len()..].trim_start())
+		});
+		match stripped {
+			Some(next) => rest = next,
+			None => break,
+		}
+	}
+	rest.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 /// The message posted to the room.
 #[must_use]
 pub fn render(headers: &Headers, body: &str) -> String {
@@ -373,6 +392,25 @@ mod tests {
 		.unwrap();
 		let text = body_text(&email);
 		assert!(text.len() < MAX_BODY + 100 && text.ends_with("mail client]"));
+	}
+
+	#[test]
+	fn subjects_compare_without_reply_prefixes() {
+		let same = [
+			"We received your application",
+			"Re: We received your application",
+			"RE:  re: FWD: fw: Aw:we received   your application ",
+			"  we RECEIVED your application",
+		];
+		for s in same {
+			assert_eq!(normalize_subject(s), "we received your application", "{s:?}");
+		}
+		// Only leading prefixes, and only whole ones.
+		assert_eq!(normalize_subject("Update re: plans"), "update re: plans");
+		assert_eq!(normalize_subject("Reply later"), "reply later");
+		assert_eq!(normalize_subject("Re:"), "");
+		assert_eq!(normalize_subject("Re: \u{e9}t\u{e9}"), "\u{e9}t\u{e9}");
+		assert_eq!(normalize_subject("\u{e9}"), "\u{e9}");
 	}
 
 	#[test]

@@ -9,12 +9,15 @@ Single user by design: one Matrix owner, any number of that owner's mailboxes.
 | Mail side | Matrix side |
 | --- | --- |
 | A JMAP thread | One room, named after the subject. The owner is the only person invited; sender ghosts join it. |
+| New Inbox mail with no In-Reply-To and no References | If its JMAP thread has no room, it joins the room whose last received mail has the same sender address and the same subject (`Re:`, `Fwd:`, `FW:`, `AW:` prefixes and spacing ignored, any case) and arrived at most 30 days earlier; with several such rooms, the most recently active one. Otherwise it gets a room as above. |
 | A sender address | One ghost, `@mail_<address>`. Its display name is the address. |
 | New Inbox mail | Plain text message with From, To, Cc, Subject, then the body. |
 | Attachments | Files in the room, up to 10 per email and 20 MiB each. |
 | Mail sent from another client, in a bridged thread | A notice from `@mailbot`. |
 | Junk, Trash, Drafts, other folders | Not bridged. Archive is read only by history import. |
 | All thread rooms | Listed in one Matrix space named "Email". |
+
+Servers thread by In-Reply-To and References only, so automated senders that set neither (application receipts, recruiters) start a new JMAP thread with every message. The bridge folds those into the earlier room, and records the new thread as that room's, so the owner's replies, which carry In-Reply-To, land there too. Mail with either header, the owner's own mail, mail of another mailbox and history import are never merged, and rooms that already exist are not merged afterwards.
 
 Only mail received after the account's first start is copied. `MMB_BACKFILL` (0 to 50, default 0) adds that many of the newest Inbox emails on the first run.
 
@@ -117,6 +120,7 @@ See `.env.example`. Unknown `MMB_` variables, out-of-range values and malformed 
 - The double puppet `as_token` can act as the owner. The bridge uses it only to join rooms and never posts as the owner.
 - Email is untrusted. It is posted as plain text with `m.mentions` empty, attachments are always `m.file`, and the bridge ignores every event sent by its own users, so mail content cannot trigger a command or a send.
 - Ghost names are addresses. Sender display names appear next to the real address, with angle brackets removed and `@` rewritten. The From header itself can still be forged; the bridge does not show SPF, DKIM or DMARC results.
+- Mail with no threading headers from the same address and subject also joins that room, so a forged From and subject get a message in without quoting anything.
 - Anyone who can get mail into a thread (by quoting its message ids in its headers) shows up in that room, and a message without a Matrix reply then goes to them. Reply to the specific message when it matters. Mail in the Inbox that claims your own address is never the default target.
 - Matrix clients may linkify URLs and, depending on their settings, fetch previews. Turn URL previews off in these rooms if that matters. The bridge fetches nothing from email content.
 - JMAP runs over plain HTTP inside the Docker network. Session URLs are rewritten to `MMB_JMAP_URL`, so the app password is sent nowhere else.
