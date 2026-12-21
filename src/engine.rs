@@ -5,7 +5,9 @@ mod history;
 mod space;
 
 use crate::{
+	appservice::{Intake, classify_decrypted},
 	config::{Account, Config},
+	crypto::{Crypto, Sealed},
 	digest,
 	jmap::{Email, Identity, JmapError, Mailboxes, PAGE, Part, Reply, Session, Submission, valid_id},
 	mail::{self, Headers},
@@ -32,6 +34,8 @@ const MAX_ATTACHMENTS: usize = 10;
 const RETRY_CAP: Duration = Duration::from_secs(300);
 /// Stalwart bans an address after repeated failed logins.
 const AUTH_RETRY: Duration = Duration::from_secs(3600);
+/// How long an encrypted reply waits for its key.
+const DECRYPT_WAIT_MS: i64 = 2 * 60 * 1000;
 const UNKNOWN_NOTICE: &str = "It is not known whether this reply was sent. It will not be retried. Check the Sent folder in a mail client before writing it again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +169,7 @@ pub struct Engine {
 	schedule: HashMap<String, Schedule>,
 	history: HashMap<String, Schedule>,
 	space: Schedule,
+	crypto: Option<Arc<Crypto>>,
 	/// Time between syncs of one account.
 	pub poll: Duration,
 	/// Longest stretch of history import in one tick, after which live mail and replies get a turn.
@@ -184,6 +189,7 @@ impl Engine {
 			schedule: HashMap::new(),
 			history: HashMap::new(),
 			space: Schedule::default(),
+			crypto: None,
 			history_slice: Duration::from_secs(2),
 		})
 	}
@@ -191,12 +197,24 @@ impl Engine {
 	/// Startup checks. The mail server may be down; the homeserver tokens must work.
 	pub async fn start(&mut self) -> Result<()> {
 		self.matrix.check_tokens().await?;
+		if self.config.encrypt {
+			let crypto = Arc::new(Crypto::open(&self.config, &self.matrix.bot(), self.state.clone()).await?);
+			self.matrix.set_crypto(crypto.clone());
+			self.crypto = Some(crypto);
+		} else {
+			// Posting there without keys would leak mail into an encrypted room in the clear.
+			anyhow::ensure!(
+				!self.state.any_encrypted()?,
+				"encrypted rooms exist: set MMB_ENCRYPT=true"
+			);
+		}
 		self.state.orphan_dispatched(UNKNOWN_NOTICE)?;
 		Ok(())
 	}
 
 	/// One round of work. An error means "try again later"; no state is lost.
 	pub async fn tick(&mut self) -> Result<()> {
+		self.open_sealed().await?;
 		self.flush_notices().await?;
 		let sent = self.send_next().await;
 		self.flush_notices().await?;
@@ -247,6 +265,44 @@ impl Engine {
 		};
 		self.linked.insert(account.address.clone(), linked.clone());
 		Ok(linked)
+	}
+
+	/// Fetches new keys and turns the owner's encrypted messages into queued replies.
+	async fn open_sealed(&self) -> Result<()> {
+		let Some(crypto) = &self.crypto else {
+			return Ok(());
+		};
+		// Mail must keep arriving if this fails; it is tried again next tick.
+		if let Err(e) = crypto.sync().await {
+			tracing::error!(error = %format!("{e:#}"), "cannot fetch keys; will retry");
+		}
+		for sealed in self.state.sealed()? {
+			let intake = match crypto.decrypt(&sealed.room_id, &sealed.event).await {
+				Ok((kind, content)) => classify_decrypted(&kind, &content),
+				Err(Sealed::Never(reason)) => Some(Intake::Reject(reason.into())),
+				Err(Sealed::Later(why)) => {
+					if now_ms().saturating_sub(sealed.ts_ms) < DECRYPT_WAIT_MS {
+						continue;
+					}
+					tracing::warn!(room = %sealed.room_id, error = %why, "cannot decrypt a message");
+					Some(Intake::Reject(
+						"Not sent: the bridge could not decrypt the message. Send it again.".into(),
+					))
+				}
+			};
+			if let Some(intake) = intake {
+				self.state.enqueue(
+					&sealed.event_id,
+					&sealed.room_id,
+					&sealed.account,
+					sealed.ts_ms,
+					&intake,
+				)?;
+			}
+			// After the reply is queued, so a crash between the two cannot lose it.
+			self.state.unseal(&sealed.event_id)?;
+		}
+		Ok(())
 	}
 
 	/// Returns true if more changes are waiting.
@@ -454,7 +510,7 @@ impl Engine {
 	}
 
 	/// Content of one attachment message: the uploaded file, or a notice saying why there is none.
-	async fn attachment(&self, linked: &Linked, user: &str, part: &Part) -> Result<Value> {
+	async fn attachment(&self, linked: &Linked, room: &str, user: &str, part: &Part) -> Result<Value> {
 		let name = file_name(part);
 		let skipped = |why: &str| Ok(notice(format!("[attachment {name} not bridged: {why}]")));
 		let max = self.config.max_attachment;
@@ -469,12 +525,12 @@ impl Engine {
 		};
 		let size = data.len();
 		let mime = mime(part);
-		match self.matrix.upload(user, &name, mime, data).await {
-			Ok(uri) => Ok(json!({
+		match self.matrix.attach(room, user, &name, mime, data).await {
+			Ok((key, source)) => Ok(json!({
 				// Always a file: nothing from an email is rendered inline.
 				"msgtype": "m.file",
 				"body": name,
-				"url": uri,
+				(key): source,
 				"info": { "mimetype": mime, "size": size },
 			})),
 			Err(MatrixError::Refused { .. }) => skipped("the homeserver refused it"),
@@ -520,7 +576,7 @@ impl Engine {
 			json!({ "msgtype": "m.text", "body": rendered })
 		});
 		for part in attachments.iter().take(MAX_ATTACHMENTS) {
-			contents.push(self.attachment(linked, &user, part).await?);
+			contents.push(self.attachment(linked, &room, &user, part).await?);
 		}
 		if attachments.len() > MAX_ATTACHMENTS {
 			let more = attachments.len() - MAX_ATTACHMENTS;

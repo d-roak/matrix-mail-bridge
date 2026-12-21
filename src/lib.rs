@@ -1,5 +1,6 @@
 pub mod appservice;
 pub mod config;
+pub mod crypto;
 pub mod engine;
 pub mod html;
 pub mod jmap;

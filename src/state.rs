@@ -54,6 +54,16 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS spaced (room_id TEXT PRIMARY KEY) STRICT;
 -- Rooms made by history import that the owner is not invited to until their history is in.
 CREATE TABLE IF NOT EXISTS uninvited (room_id TEXT PRIMARY KEY) STRICT;
+-- Rooms with encryption on. Never removed: a room cannot go back.
+CREATE TABLE IF NOT EXISTS encrypted (room_id TEXT PRIMARY KEY) STRICT;
+-- Encrypted events from the owner that wait to be decrypted.
+CREATE TABLE IF NOT EXISTS sealed (
+	event_id TEXT PRIMARY KEY,
+	room_id TEXT NOT NULL,
+	account TEXT NOT NULL,
+	ts_ms INTEGER NOT NULL,
+	event TEXT NOT NULL
+) STRICT;
 -- Emails chosen for history import. `done` rows count against the limit.
 CREATE TABLE IF NOT EXISTS history (
 	account TEXT NOT NULL,
@@ -122,6 +132,17 @@ pub struct Pending {
 	pub received_at: i64,
 	/// Failed tries of its thread.
 	pub attempts: i64,
+}
+
+/// An encrypted event from the owner.
+#[derive(Debug, Clone)]
+pub struct SealedEvent {
+	pub event_id: String,
+	pub room_id: String,
+	pub account: String,
+	pub ts_ms: i64,
+	/// The event as the homeserver sent it.
+	pub event: String,
 }
 
 /// A bridged email and the Matrix events that show it.
@@ -432,6 +453,55 @@ impl State {
 			"UPDATE outbox SET state = 'unknown', notice = ?1, body = '' WHERE state = 'dispatched'",
 			[notice],
 		)?;
+		Ok(())
+	}
+
+	pub fn set_encrypted(&self, room_id: &str) -> Result<()> {
+		self.db()
+			.execute("INSERT OR IGNORE INTO encrypted VALUES (?1)", [room_id])?;
+		Ok(())
+	}
+
+	pub fn is_encrypted(&self, room_id: &str) -> Result<bool> {
+		self.exists("SELECT EXISTS (SELECT 1 FROM encrypted WHERE room_id = ?1)", [room_id])
+	}
+
+	pub fn any_encrypted(&self) -> Result<bool> {
+		self.exists("SELECT EXISTS (SELECT 1 FROM encrypted)", [])
+	}
+
+	/// Keeps an event until it can be decrypted. Repeated deliveries are ignored.
+	pub fn seal(&self, s: &SealedEvent) -> Result<()> {
+		// A delivery repeated after the event was dealt with must not come back.
+		self.db().execute(
+			"INSERT OR IGNORE INTO sealed SELECT ?1, ?2, ?3, ?4, ?5 \
+			 WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE event_id = ?1)",
+			params![s.event_id, s.room_id, s.account, s.ts_ms, s.event],
+		)?;
+		Ok(())
+	}
+
+	pub fn sealed(&self) -> Result<Vec<SealedEvent>> {
+		let db = self.db();
+		let mut stmt =
+			db.prepare("SELECT event_id, room_id, account, ts_ms, event FROM sealed ORDER BY ts_ms, rowid")?;
+		let rows = stmt
+			.query_map([], |r| {
+				Ok(SealedEvent {
+					event_id: r.get(0)?,
+					room_id: r.get(1)?,
+					account: r.get(2)?,
+					ts_ms: r.get(3)?,
+					event: r.get(4)?,
+				})
+			})?
+			.collect::<Result<_, _>>()?;
+		Ok(rows)
+	}
+
+	pub fn unseal(&self, event_id: &str) -> Result<()> {
+		self.db()
+			.execute("DELETE FROM sealed WHERE event_id = ?1", [event_id])?;
 		Ok(())
 	}
 

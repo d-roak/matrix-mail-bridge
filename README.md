@@ -18,6 +18,10 @@ Single user by design: one Matrix owner, any number of that owner's mailboxes.
 
 Only mail received after the account's first start is copied. `MMB_BACKFILL` (0 to 50, default 0) adds that many of the newest Inbox emails on the first run.
 
+## Encryption
+
+Set `MMB_ENCRYPT=true`. The bot gets a device whose keys live in `/state/crypto`; new thread rooms are created encrypted. It cannot be turned off again while encrypted rooms exist. Losing the state volume loses the bot's keys: replies in those rooms stop working.
+
 ## History import
 
 Off by default. Set `MMB_HISTORY_SINCE=2026-05-30` (UTC date) to import older mail from Inbox, Archive and Sent. `MMB_HISTORY_LIMIT` caps the number of emails per account, counted over all runs. Raise or remove it and restart to continue.
@@ -39,7 +43,7 @@ Off by default. Set `MMB_HISTORY_SINCE=2026-05-30` (UTC date) to import older ma
 
 A reply is submitted at most once. If the answer from the mail server is lost, or the bridge stops mid-send, the room says the result is unknown and you check the Sent folder yourself. Replies that could not be submitted within 10 minutes are dropped with a notice.
 
-Refused with a notice: encrypted events, files and images, edits, deletions, reactions, Matrix threads. The bridge never replies on its own.
+Refused with a notice: encrypted events in unencrypted rooms, plain messages in encrypted ones, files and images, edits, deletions, reactions, Matrix threads. The bridge never replies on its own.
 
 ## Deploy
 
@@ -82,7 +86,10 @@ See `.env.example`. Unknown `MMB_` variables, out-of-range values and malformed 
 - New and young. No independent security review, no `cargo audit`, no release.
 - Tested end to end only against throwaway Stalwart v1.2.1 and Tuwunel v2.1.0. No other JMAP server or homeserver has been tried, and delivery to outside domains is untested.
 - One Matrix owner. No multi-user setup.
-- No encrypted rooms.
+- Rooms made before encryption was turned on stay unencrypted.
+- Room names (the subject) and sender addresses are room state, which Matrix does not encrypt.
+- A new login of yours can read old encrypted mail only if your client restores the keys from its key backup.
+- Clients may show a warning on messages from sender ghosts, because the bot's device encrypts for them.
 - At most 10 replies wait in the queue.
 - History import scans the whole window in one step each time its settings change. Replies wait during the scan.
 - No license yet.
@@ -104,7 +111,9 @@ See `.env.example`. Unknown `MMB_` variables, out-of-range values and malformed 
 ## Security notes
 
 - Whoever controls the owner's Matrix account can send mail as every configured mailbox. The accounts file and the state volume are as sensitive as the mailboxes.
-- Rooms are unencrypted. Mail text and attachments are stored on the homeserver in the clear.
+- With `MMB_ENCRYPT=true`, new thread rooms are encrypted up to the bridge: message bodies, headers and attachments are unreadable in the homeserver's database. The keys, the mail passwords and the mail itself are on the same host, so root there reads everything. Whoever controls the homeserver can also add a device to your account and receive new keys.
+- In an encrypted room a reply is mailed only if it was encrypted by a device of yours. Plain messages and anything that cannot be decrypted within 2 minutes are refused.
+- Without encryption, mail text and attachments are stored on the homeserver in the clear.
 - The double puppet `as_token` can act as the owner. The bridge uses it only to join rooms and never posts as the owner.
 - Email is untrusted. It is posted as plain text with `m.mentions` empty, attachments are always `m.file`, and the bridge ignores every event sent by its own users, so mail content cannot trigger a command or a send.
 - Ghost names are addresses. Sender display names appear next to the real address, with angle brackets removed and `@` rewritten. The From header itself can still be forged; the bridge does not show SPF, DKIM or DMARC results.
@@ -133,7 +142,7 @@ Read from each project's source on 2026-11-27. None of the alternatives was run.
 | HTML mail | plain text | plain, links or rich | formatted | formatted |
 | New mail arrives by | 15 s polling | JMAP push | IMAP IDLE, or 30 s polling for Gmail | SMTP delivery |
 | Read state sync | no | both ways | unknown | no |
-| Encrypted rooms | no | no | claimed in its README | yes |
+| Encrypted rooms | yes, up to the bridge | no | claimed in its README | yes |
 | Failed sends | retried only before submission, never submitted twice | durable queue, 10 attempts | reported in the room | queued for temporary errors |
 | Latest release | none | v0.5.9 (2026-09-30) | v1.9.3 (2026-06-03) | v0.9.31 (2026-04-25) |
 

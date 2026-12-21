@@ -1,6 +1,9 @@
 //! The endpoint the homeserver pushes events to. It only validates and queues; the worker acts.
 
-use crate::{config::Config, state::State};
+use crate::{
+	config::Config,
+	state::{SealedEvent, State},
+};
 use axum::{
 	Json, Router,
 	extract::{DefaultBodyLimit, Request, State as Shared},
@@ -78,7 +81,7 @@ fn classify(content: &Value, kind: &str) -> Option<Intake> {
 	match kind {
 		"m.room.message" => {}
 		"m.room.encrypted" => {
-			return reject("Not sent: encrypted messages cannot be read by the bridge. Keep this room unencrypted.");
+			return reject("Not sent: encryption is not set up for this room in the bridge.");
 		}
 		"m.room.redaction" => return reject("Deleting here does not delete or recall any email."),
 		"m.reaction" => return reject("Reactions are not sent by email."),
@@ -143,8 +146,18 @@ fn classify(content: &Value, kind: &str) -> Option<Intake> {
 	})
 }
 
+/// What a decrypted event asks for.
+#[must_use]
+pub fn classify_decrypted(kind: &str, content: &Value) -> Option<Intake> {
+	// An encrypted event inside an encrypted one is nonsense.
+	if kind == "m.room.encrypted" {
+		return reject("Not sent: only text messages become email.");
+	}
+	classify(content, kind)
+}
+
 fn intake(app: &App, raw: Value) -> anyhow::Result<()> {
-	let Ok(event) = serde_json::from_value::<Event>(raw) else {
+	let Ok(event) = serde_json::from_value::<Event>(raw.clone()) else {
 		// Dropping one malformed event must not make the homeserver resend the whole batch forever.
 		// The parse error is not logged: it can quote the message.
 		tracing::warn!("ignoring malformed event");
@@ -172,7 +185,28 @@ fn intake(app: &App, raw: Value) -> anyhow::Result<()> {
 		tracing::warn!(room = %event.room_id, sender = %event.sender, "refusing event from non-owner");
 		return Ok(());
 	}
-	if let Some(intake) = classify(&event.content, &event.kind) {
+	let empty = event.content.as_object().is_none_or(serde_json::Map::is_empty);
+	let intake = if app.state.is_encrypted(&event.room_id)? {
+		match event.kind.as_str() {
+			// Redacted before it arrived.
+			"m.room.encrypted" | "m.room.message" if empty => None,
+			"m.room.encrypted" => {
+				return app.state.seal(&SealedEvent {
+					event_id: event.event_id,
+					room_id: event.room_id,
+					account,
+					ts_ms: event.origin_server_ts,
+					event: raw.to_string(),
+				});
+			}
+			// Accepting plain text here would let anything that can post as the owner skip the keys.
+			"m.room.message" => reject("Not sent: this room is encrypted and the message was not."),
+			kind => classify(&event.content, kind),
+		}
+	} else {
+		classify(&event.content, &event.kind)
+	};
+	if let Some(intake) = intake {
 		app.state.enqueue(
 			&event.event_id,
 			&event.room_id,
