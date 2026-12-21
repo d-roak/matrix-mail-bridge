@@ -8,7 +8,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub const BOT_LOCALPART: &str = "mailbot";
 pub const GHOST_PREFIX: &str = "mail_";
 
-const ALLOWED: [&str; 15] = [
+const ALLOWED: [&str; 16] = [
 	"MMB_HOMESERVER_URL",
 	"MMB_SERVER_NAME",
 	"MMB_OWNER_MXID",
@@ -24,6 +24,7 @@ const ALLOWED: [&str; 15] = [
 	"MMB_MAX_ATTACHMENT_MB",
 	"MMB_HISTORY_SINCE",
 	"MMB_HISTORY_LIMIT",
+	"MMB_ENCRYPT",
 ];
 
 /// A value that never shows up in `Debug` output.
@@ -113,6 +114,8 @@ pub struct Config {
 	pub poll: Duration,
 	pub max_attachment: usize,
 	pub history: Option<History>,
+	/// New thread rooms are encrypted up to the bridge.
+	pub encrypt: bool,
 }
 
 /// Strictly `YYYY-MM-DD`, not in the future.
@@ -195,6 +198,12 @@ impl Config {
 			"MMB_HISTORY_LIMIT needs MMB_HISTORY_SINCE"
 		);
 
+		let encrypt = match optional("MMB_ENCRYPT") {
+			None | Some("false") => false,
+			Some("true") => true,
+			Some(_) => bail!("MMB_ENCRYPT must be true or false"),
+		};
+
 		Ok(Self {
 			homeserver: http_url("MMB_HOMESERVER_URL", required("MMB_HOMESERVER_URL")?)?,
 			server_name,
@@ -213,6 +222,7 @@ impl Config {
 			poll: Duration::from_secs(number("MMB_POLL_SECONDS", 15, 5, 3600)?.into()),
 			max_attachment: usize::try_from(number("MMB_MAX_ATTACHMENT_MB", 20, 0, 90)?)? * 1024 * 1024,
 			history,
+			encrypt,
 		})
 	}
 
@@ -261,6 +271,8 @@ mod tests {
 		assert_eq!((c.backfill, c.poll.as_secs()), (0, 15));
 		assert_eq!(c.doublepuppet_token, None);
 		assert_eq!(c.history, None);
+		assert!(!c.encrypt);
+		assert!(with("MMB_ENCRYPT", "true").unwrap().encrypt);
 		let since = with("MMB_HISTORY_SINCE", "1970-01-02").unwrap().history;
 		assert_eq!(
 			since,
@@ -303,6 +315,7 @@ mod tests {
 			// A cap alone would look like an import that does nothing.
 			("MMB_HISTORY_LIMIT", "50"),
 			("MMB_HISTORY_SINC", "2026-05-30"),
+			("MMB_ENCRYPT", "yes"),
 		] {
 			assert!(with(key, value).is_err(), "{key}={value}");
 		}

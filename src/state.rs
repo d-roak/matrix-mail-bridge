@@ -1,10 +1,16 @@
 //! The bridge's own database. Dedupe lives in UNIQUE constraints, not in application code.
 //! Message bodies are not stored, except the owner's reply while it waits to be sent.
 
-use crate::{appservice::Intake, mail::Headers};
+use crate::{
+	appservice::Intake,
+	mail::{Headers, normalize_subject},
+};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashSet, path::Path, sync::Mutex, sync::MutexGuard, sync::PoisonError};
+
+/// How long after its last received mail a room can still take mail without threading headers.
+pub const JOIN_WINDOW_SECS: i64 = 30 * 24 * 3600;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -54,6 +60,16 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS spaced (room_id TEXT PRIMARY KEY) STRICT;
 -- Rooms made by history import that the owner is not invited to until their history is in.
 CREATE TABLE IF NOT EXISTS uninvited (room_id TEXT PRIMARY KEY) STRICT;
+-- Rooms with encryption on. Never removed: a room cannot go back.
+CREATE TABLE IF NOT EXISTS encrypted (room_id TEXT PRIMARY KEY) STRICT;
+-- Encrypted events from the owner that wait to be decrypted.
+CREATE TABLE IF NOT EXISTS sealed (
+	event_id TEXT PRIMARY KEY,
+	room_id TEXT NOT NULL,
+	account TEXT NOT NULL,
+	ts_ms INTEGER NOT NULL,
+	event TEXT NOT NULL
+) STRICT;
 -- Emails chosen for history import. `done` rows count against the limit.
 CREATE TABLE IF NOT EXISTS history (
 	account TEXT NOT NULL,
@@ -122,6 +138,30 @@ pub struct Pending {
 	pub received_at: i64,
 	/// Failed tries of its thread.
 	pub attempts: i64,
+}
+
+/// An encrypted event from the owner.
+#[derive(Debug, Clone)]
+pub struct SealedEvent {
+	pub event_id: String,
+	pub room_id: String,
+	pub account: String,
+	pub ts_ms: i64,
+	/// The event as the homeserver sent it.
+	pub event: String,
+}
+
+/// Mail that arrived in a JMAP thread no room exists for yet.
+#[derive(Debug, Clone)]
+pub struct Arrival<'a> {
+	pub account: &'a str,
+	pub thread_id: &'a str,
+	/// Address of the sender, who is not the owner.
+	pub sender: &'a str,
+	pub subject: &'a str,
+	pub received_at: i64,
+	/// Neither In-Reply-To nor References: the mail server could not thread it.
+	pub headerless: bool,
 }
 
 /// A bridged email and the Matrix events that show it.
@@ -216,6 +256,56 @@ impl State {
 			[account, thread_id, room_id],
 		)?;
 		Ok(())
+	}
+
+	/// The room a mail without threading headers belongs to, when its thread has none: the room of
+	/// the account whose last received mail has the same sender (exact address) and subject (reply
+	/// prefixes ignored) and came at most [`JOIN_WINDOW_SECS`] before it, the most recent one if
+	/// several do. The thread is then recorded as that room's too, so later mail of the thread, such as
+	/// the owner's replies, lands there. Mail with headers is never moved: the server's threading holds.
+	pub fn join_room(&self, arrival: &Arrival<'_>) -> Result<Option<String>> {
+		if !arrival.headerless {
+			return Ok(None);
+		}
+		let subject = normalize_subject(arrival.subject);
+		if subject.is_empty() {
+			return Ok(None);
+		}
+		let sender = arrival.sender.to_lowercase();
+		let since = arrival.received_at.saturating_sub(JOIN_WINDOW_SECS);
+		let found = {
+			let db = self.db();
+			let mut query = db.prepare(
+				"SELECT room_id, headers FROM emails WHERE account = ?1 AND outgoing = 0 AND received_at >= ?2 \
+				 ORDER BY received_at DESC, rowid DESC",
+			)?;
+			let mut rows = query.query(params![arrival.account, since])?;
+			let mut seen = HashSet::new();
+			let mut found = None;
+			while let Some(row) = rows.next()? {
+				let room: String = row.get(0)?;
+				// Newest first, so the first mail of a room is its last one.
+				if !seen.insert(room.clone()) {
+					continue;
+				}
+				let headers: Option<Headers> = serde_json::from_str(&row.get::<_, String>(1)?).ok();
+				let last_sender = headers
+					.as_ref()
+					.and_then(|h| h.from.first())
+					.and_then(|a| a.email.as_deref());
+				if last_sender.is_some_and(|s| s.to_lowercase() == sender)
+					&& headers.is_some_and(|h| normalize_subject(&h.subject) == subject)
+				{
+					found = Some(room);
+					break;
+				}
+			}
+			found
+		};
+		if let Some(room) = &found {
+			self.add_room(arrival.account, arrival.thread_id, room)?;
+		}
+		Ok(found)
 	}
 
 	pub fn account_of_room(&self, room_id: &str) -> Result<Option<String>> {
@@ -432,6 +522,55 @@ impl State {
 			"UPDATE outbox SET state = 'unknown', notice = ?1, body = '' WHERE state = 'dispatched'",
 			[notice],
 		)?;
+		Ok(())
+	}
+
+	pub fn set_encrypted(&self, room_id: &str) -> Result<()> {
+		self.db()
+			.execute("INSERT OR IGNORE INTO encrypted VALUES (?1)", [room_id])?;
+		Ok(())
+	}
+
+	pub fn is_encrypted(&self, room_id: &str) -> Result<bool> {
+		self.exists("SELECT EXISTS (SELECT 1 FROM encrypted WHERE room_id = ?1)", [room_id])
+	}
+
+	pub fn any_encrypted(&self) -> Result<bool> {
+		self.exists("SELECT EXISTS (SELECT 1 FROM encrypted)", [])
+	}
+
+	/// Keeps an event until it can be decrypted. Repeated deliveries are ignored.
+	pub fn seal(&self, s: &SealedEvent) -> Result<()> {
+		// A delivery repeated after the event was dealt with must not come back.
+		self.db().execute(
+			"INSERT OR IGNORE INTO sealed SELECT ?1, ?2, ?3, ?4, ?5 \
+			 WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE event_id = ?1)",
+			params![s.event_id, s.room_id, s.account, s.ts_ms, s.event],
+		)?;
+		Ok(())
+	}
+
+	pub fn sealed(&self) -> Result<Vec<SealedEvent>> {
+		let db = self.db();
+		let mut stmt =
+			db.prepare("SELECT event_id, room_id, account, ts_ms, event FROM sealed ORDER BY ts_ms, rowid")?;
+		let rows = stmt
+			.query_map([], |r| {
+				Ok(SealedEvent {
+					event_id: r.get(0)?,
+					room_id: r.get(1)?,
+					account: r.get(2)?,
+					ts_ms: r.get(3)?,
+					event: r.get(4)?,
+				})
+			})?
+			.collect::<Result<_, _>>()?;
+		Ok(rows)
+	}
+
+	pub fn unseal(&self, event_id: &str) -> Result<()> {
+		self.db()
+			.execute("DELETE FROM sealed WHERE event_id = ?1", [event_id])?;
 		Ok(())
 	}
 
@@ -751,6 +890,170 @@ mod tests {
 		.unwrap();
 		assert_eq!(s.history_counts("a@x.test").unwrap(), (1, 1));
 		assert_eq!(s.meta("history:a@x.test").unwrap().as_deref(), Some("k2"));
+	}
+
+	const ACCOUNT: &str = "a@x.test";
+	const DAY: i64 = 24 * 3600;
+	const T0: i64 = 1_800_000_000;
+
+	/// A bridged email from `from` in `room`, as the engine records it.
+	fn mail(s: &State, id: &str, room: &str, from: &str, subject: &str, received: i64, outgoing: bool) {
+		let headers = Headers {
+			from: vec![crate::jmap::Address {
+				name: None,
+				email: Some(from.into()),
+			}],
+			subject: subject.into(),
+			..Headers::default()
+		};
+		s.add_room(ACCOUNT, &format!("thread-of-{id}"), room).unwrap();
+		s.add_email(&Record {
+			account: ACCOUNT,
+			email_id: id,
+			room_id: room,
+			fingerprint: None,
+			received_at: received,
+			outgoing,
+			posted_ms: received,
+			headers: &headers,
+			events: &[],
+		})
+		.unwrap();
+	}
+
+	fn arrival<'a>(thread: &'a str, sender: &'a str, subject: &'a str, received: i64) -> Arrival<'a> {
+		Arrival {
+			account: ACCOUNT,
+			thread_id: thread,
+			sender,
+			subject,
+			received_at: received,
+			headerless: true,
+		}
+	}
+
+	const RECRUITER: &str = "wearesubvisual@emails.homerun.co";
+	const SUBJECT: &str = "We received your application";
+
+	#[test]
+	fn mail_without_headers_joins_the_room_of_its_conversation() {
+		let s = state();
+		mail(&s, "first", "!room", RECRUITER, SUBJECT, T0, false);
+		// The sender's address and the subject differ only in case, prefixes and spacing.
+		let again = arrival(
+			"t2",
+			"WeAreSubvisual@Emails.Homerun.co",
+			" RE:  we received your APPLICATION",
+			T0 + DAY,
+		);
+		assert_eq!(s.join_room(&again).unwrap().as_deref(), Some("!room"));
+		// The thread belongs to the room now, for the mail that follows in it.
+		assert_eq!(s.room(ACCOUNT, "t2").unwrap().as_deref(), Some("!room"));
+		// The owner's reply is threaded onto the headerless mail, so it lands in thread t2.
+		mail(&s, "second", "!room", RECRUITER, SUBJECT, T0 + DAY, false);
+		mail(
+			&s,
+			"mine",
+			"!room",
+			"me@x.test",
+			"Re: We received your application",
+			T0 + DAY + 60,
+			true,
+		);
+		assert_eq!(s.room(ACCOUNT, "t2").unwrap().as_deref(), Some("!room"));
+		// A third headerless mail still finds the room, now through the second one.
+		let third = arrival("t3", RECRUITER, SUBJECT, T0 + 2 * DAY);
+		assert_eq!(s.join_room(&third).unwrap().as_deref(), Some("!room"));
+		assert_eq!(s.room(ACCOUNT, "t3").unwrap().as_deref(), Some("!room"));
+	}
+
+	#[test]
+	fn mail_that_does_not_match_gets_its_own_room() {
+		let s = state();
+		mail(&s, "first", "!room", RECRUITER, SUBJECT, T0, false);
+		let none = |a: Arrival<'_>| {
+			assert_eq!(s.join_room(&a).unwrap(), None, "{a:?}");
+			assert_eq!(s.room(ACCOUNT, a.thread_id).unwrap(), None, "{a:?}");
+		};
+		none(arrival("t", "someone.else@homerun.co", SUBJECT, T0 + DAY));
+		none(arrival("t", "xwearesubvisual@emails.homerun.co", SUBJECT, T0 + DAY));
+		none(arrival("t", RECRUITER, "Your interview", T0 + DAY));
+		none(arrival("t", RECRUITER, "We received your application today", T0 + DAY));
+		none(arrival("t", RECRUITER, "", T0 + DAY));
+		none(arrival("t", RECRUITER, "Re:", T0 + DAY));
+		none(arrival("t", RECRUITER, SUBJECT, T0 + 30 * DAY + 1));
+		none(Arrival {
+			headerless: false,
+			..arrival("t", RECRUITER, SUBJECT, T0 + DAY)
+		});
+		none(Arrival {
+			account: "other@x.test",
+			..arrival("t", RECRUITER, SUBJECT, T0 + DAY)
+		});
+		// The window is 30 days, inclusive.
+		assert_eq!(
+			s.join_room(&arrival("edge", RECRUITER, SUBJECT, T0 + 30 * DAY))
+				.unwrap()
+				.as_deref(),
+			Some("!room")
+		);
+	}
+
+	#[test]
+	fn only_received_mail_counts_and_the_last_one_decides() {
+		let s = state();
+		// A room of the owner's own mail never takes someone else's.
+		mail(&s, "mine", "!mine", "me@x.test", SUBJECT, T0, true);
+		assert_eq!(
+			s.join_room(&arrival("t1", "me@x.test", SUBJECT, T0 + DAY)).unwrap(),
+			None
+		);
+		// Someone else wrote last in this room.
+		mail(&s, "r1", "!busy", RECRUITER, SUBJECT, T0, false);
+		mail(&s, "r2", "!busy", "colleague@homerun.co", SUBJECT, T0 + 60, false);
+		assert_eq!(s.join_room(&arrival("t2", RECRUITER, SUBJECT, T0 + DAY)).unwrap(), None);
+		// A mail already recorded without headers (a placeholder) is no match.
+		s.add_email(&Record {
+			account: ACCOUNT,
+			email_id: "broken",
+			room_id: "!broken",
+			fingerprint: None,
+			received_at: T0,
+			outgoing: false,
+			posted_ms: 1,
+			headers: &Headers::default(),
+			events: &[],
+		})
+		.unwrap();
+		assert_eq!(s.join_room(&arrival("t3", "", "", T0 + DAY)).unwrap(), None);
+	}
+
+	#[test]
+	fn the_most_recent_candidate_wins() {
+		for order in [false, true] {
+			let s = state();
+			let rooms = [("!old", "old", T0), ("!new", "new", T0 + 5 * DAY)];
+			for (room, id, at) in if order { [rooms[1], rooms[0]] } else { rooms } {
+				mail(&s, id, room, RECRUITER, SUBJECT, at, false);
+			}
+			let found = s.join_room(&arrival("t", RECRUITER, SUBJECT, T0 + 6 * DAY)).unwrap();
+			assert_eq!(found.as_deref(), Some("!new"), "inserted newest first: {order}");
+			// Only the older one is still in the window later: it is the only candidate then.
+			let later = arrival("t-later", RECRUITER, SUBJECT, T0 + 33 * DAY);
+			assert_eq!(s.join_room(&later).unwrap().as_deref(), Some("!new"));
+			let much_later = arrival("t-much", RECRUITER, SUBJECT, T0 + 36 * DAY);
+			assert_eq!(s.join_room(&much_later).unwrap(), None);
+		}
+	}
+
+	#[test]
+	fn a_thread_with_a_room_keeps_it() {
+		let s = state();
+		mail(&s, "first", "!room", RECRUITER, SUBJECT, T0, false);
+		s.add_room(ACCOUNT, "t", "!elsewhere").unwrap();
+		// The engine does not ask when the thread has a room; if it did, the room would not change.
+		s.join_room(&arrival("t", RECRUITER, SUBJECT, T0 + DAY)).unwrap();
+		assert_eq!(s.room(ACCOUNT, "t").unwrap().as_deref(), Some("!elsewhere"));
 	}
 
 	#[test]

@@ -2,15 +2,19 @@
 name = "matrix-mail-bridge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.96"
 publish = false
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
 html5ever = "0.38"
+matrix-sdk-common = "0.20"
+matrix-sdk-crypto = "0.20"
+matrix-sdk-sqlite = { version = "0.20", default-features = false, features = ["crypto-store"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+ruma = { version = "0.18", features = ["client-api-c", "events"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -20,7 +24,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3"
 
 [lints.clippy]

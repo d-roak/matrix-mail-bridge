@@ -24,7 +24,16 @@ const META: [&str; 7] = [
 	"messageId",
 	"size",
 ];
-const FULL: [&str; 7] = ["from", "to", "cc", "replyTo", "subject", "references", "textBody"];
+const FULL: [&str; 8] = [
+	"from",
+	"to",
+	"cc",
+	"replyTo",
+	"subject",
+	"inReplyTo",
+	"references",
+	"textBody",
+];
 
 #[derive(Debug)]
 pub enum JmapError {
@@ -103,10 +112,21 @@ pub struct Email {
 	pub cc: Option<Vec<Address>>,
 	pub reply_to: Option<Vec<Address>>,
 	pub subject: Option<String>,
+	pub in_reply_to: Option<Vec<String>>,
 	pub references: Option<Vec<String>>,
 	pub text_body: Option<Vec<Part>>,
 	pub attachments: Option<Vec<Part>>,
 	pub body_values: Option<HashMap<String, BodyValue>>,
+}
+
+impl Email {
+	/// True if the email names no parent: neither In-Reply-To nor References. Only the full email
+	/// carries the headers, so this is meaningful after [`Session::email`].
+	#[must_use]
+	pub fn headerless(&self) -> bool {
+		let empty = |ids: &Option<Vec<String>>| ids.as_ref().is_none_or(Vec::is_empty);
+		empty(&self.in_reply_to) && empty(&self.references)
+	}
 }
 
 /// Mailbox ids by the role the bridge cares about.
@@ -652,6 +672,21 @@ impl Session {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn headerless_means_no_in_reply_to_and_no_references() {
+		let email = |extra: Value| -> Email {
+			let mut base = json!({
+				"id": "e", "threadId": "t", "mailboxIds": {}, "receivedAt": "2026-01-01T00:00:00Z", "size": 1,
+			});
+			base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+			serde_json::from_value(base).unwrap()
+		};
+		assert!(email(json!({})).headerless());
+		assert!(email(json!({ "inReplyTo": null, "references": [] })).headerless());
+		assert!(!email(json!({ "inReplyTo": ["<a@x.test>"] })).headerless());
+		assert!(!email(json!({ "references": ["<a@x.test>"] })).headerless());
+	}
 
 	#[test]
 	fn session_urls_stay_on_the_configured_server() {

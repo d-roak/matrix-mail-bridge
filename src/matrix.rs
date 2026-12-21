@@ -1,9 +1,12 @@
 //! The handful of client-server API calls the bridge needs, as an appservice.
 
-use crate::config::{BOT_LOCALPART, Config};
+use crate::{
+	config::{BOT_LOCALPART, Config},
+	crypto::{Crypto, encrypt_file},
+};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Debug)]
 pub enum MatrixError {
@@ -30,10 +33,17 @@ fn transient(e: reqwest::Error) -> MatrixError {
 	MatrixError::Transient(e.without_url().to_string())
 }
 
+/// A failure on this side, such as the key store: nothing is lost, so try again.
+fn local(e: anyhow::Error) -> MatrixError {
+	MatrixError::Transient(format!("encryption: {e:#}"))
+}
+
 #[derive(Debug, Clone)]
 pub struct Matrix {
 	client: reqwest::Client,
 	config: Config,
+	/// Set when encryption is on.
+	crypto: Option<Arc<Crypto>>,
 }
 
 impl Matrix {
@@ -44,6 +54,7 @@ impl Matrix {
 				.no_proxy()
 				.build()?,
 			config: config.clone(),
+			crypto: None,
 		})
 	}
 
@@ -91,6 +102,18 @@ impl Matrix {
 			.ok_or_else(|| MatrixError::Transient(format!("response has no {key}")))
 	}
 
+	pub fn set_crypto(&mut self, crypto: Arc<Crypto>) {
+		self.crypto = Some(crypto);
+	}
+
+	/// The keys, if this room is encrypted.
+	fn keys_for(&self, room: &str) -> Result<Option<&Crypto>> {
+		match &self.crypto {
+			Some(crypto) if crypto.is_encrypted(room).map_err(local)? => Ok(Some(crypto)),
+			_ => Ok(None),
+		}
+	}
+
 	#[must_use]
 	pub fn bot(&self) -> String {
 		self.config.mxid(BOT_LOCALPART)
@@ -135,20 +158,46 @@ impl Matrix {
 	/// Creates a thread room, or returns the one already holding its alias (crash between create and save).
 	pub async fn create_room(&self, alias: &str, name: &str, topic: &str, invite_owner: bool) -> Result<String> {
 		let invite: &[&String] = if invite_owner { &[&self.config.owner] } else { &[] };
-		self.create(
-			alias,
-			json!({
-				"preset": "private_chat",
-				"room_alias_name": alias,
-				"name": name,
-				"topic": topic,
-				"invite": invite,
-				// Only the bot may invite, so nobody else ends up reading the mail. The default level also
-				// keeps the owner from enabling encryption by accident.
-				"power_level_content_override": { "invite": 50 },
-			}),
-		)
-		.await
+		let initial_state = if self.crypto.is_some() {
+			json!([{ "type": "m.room.encryption", "state_key": "", "content": { "algorithm": "m.megolm.v1.aes-sha2" } }])
+		} else {
+			json!([])
+		};
+		let room = self
+			.create(
+				alias,
+				json!({
+					"preset": "private_chat",
+					"room_alias_name": alias,
+					"name": name,
+					"topic": topic,
+					"invite": invite,
+					// Only the bot may invite, so nobody else ends up reading the mail. The default level also
+					// keeps the owner from enabling encryption by accident.
+					"power_level_content_override": { "invite": 50 },
+					"initial_state": initial_state,
+				}),
+			)
+			.await?;
+		if let Some(crypto) = &self.crypto {
+			// Asked, not assumed: the alias may hold a room made before encryption was turned on.
+			let path = [
+				"_matrix",
+				"client",
+				"v3",
+				"rooms",
+				&room,
+				"state",
+				"m.room.encryption",
+				"",
+			];
+			match Self::run(self.request(Method::GET, &path, &self.bot())?).await {
+				Ok(_) => crypto.set_encrypted(&room).map_err(local)?,
+				Err(MatrixError::Refused { status: 404, .. }) => {}
+				Err(e) => return Err(e),
+			}
+		}
+		Ok(room)
 	}
 
 	/// Creates the space, or returns the one already holding its alias. Only the bot can invite to it,
@@ -240,7 +289,13 @@ impl Matrix {
 	pub async fn send(&self, room: &str, user: &str, txn: &str, mut content: Value, ts: Option<i64>) -> Result<String> {
 		// Text from email must never ping anyone, `@room` included.
 		content["m.mentions"] = json!({});
-		let path = ["_matrix", "client", "v3", "rooms", room, "send", "m.room.message", txn];
+		let kind = if let Some(crypto) = self.keys_for(room)? {
+			content = crypto.encrypt(room, &content).await.map_err(local)?;
+			"m.room.encrypted"
+		} else {
+			"m.room.message"
+		};
+		let path = ["_matrix", "client", "v3", "rooms", room, "send", kind, txn];
 		let mut request = self.request(Method::PUT, &path, user)?.json(&content);
 		if let Some(ts) = ts {
 			request = request.query(&[("ts", ts)]);
@@ -248,7 +303,29 @@ impl Matrix {
 		Self::string_field(request, "event_id").await
 	}
 
-	pub async fn upload(&self, user: &str, name: &str, mime: &str, data: Vec<u8>) -> Result<String> {
+	/// Uploads an attachment for `room`. Returns the key and value that point a message at it:
+	/// `url`, or `file` with the decryption key in an encrypted room.
+	pub async fn attach(
+		&self,
+		room: &str,
+		user: &str,
+		name: &str,
+		mime: &str,
+		data: Vec<u8>,
+	) -> Result<(&'static str, Value)> {
+		if self.keys_for(room)?.is_none() {
+			return Ok(("url", json!(self.upload(user, name, mime, data).await?)));
+		}
+		let (ciphertext, mut file) = encrypt_file(&data).map_err(local)?;
+		// The name and type stay inside the encrypted message.
+		let url = self
+			.upload(user, "file", "application/octet-stream", ciphertext)
+			.await?;
+		file["url"] = json!(url);
+		Ok(("file", file))
+	}
+
+	async fn upload(&self, user: &str, name: &str, mime: &str, data: Vec<u8>) -> Result<String> {
 		let request = self
 			.request(Method::POST, &["_matrix", "media", "v3", "upload"], user)?
 			.query(&[("filename", name)])

@@ -16,10 +16,21 @@ use matrix_mail_bridge::{
 	engine::Engine,
 	state::{SendState, State},
 };
+use matrix_sdk_crypto::{
+	AttachmentDecryptor, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MediaEncryptionInfo,
+	OlmMachine, OlmMachineBuilder, TrustRequirement,
+	types::requests::{AnyOutgoingRequest, ToDeviceRequest},
+};
 use reqwest::{Method, Url};
+use ruma::{
+	RoomId, UserId,
+	api::{IncomingResponse, IncomingResponseExt, client as api},
+	serde::Raw,
+};
 use serde_json::{Value, json};
 use std::{
-	collections::HashMap,
+	collections::{BTreeMap, HashMap},
+	io::Read,
 	path::Path,
 	process::Command,
 	sync::{
@@ -694,7 +705,7 @@ async fn against_real_stalwart_and_tuwunel() {
 	})
 	.await;
 	settle(&mut engine).await;
-	assert_eq!(owner.find("encrypted messages cannot").await.len(), 1);
+	assert_eq!(owner.find("encryption is not set up").await.len(), 1);
 	assert_eq!(owner.find("Edit ignored").await.len(), 1);
 	assert_eq!(proxy.submissions.load(Ordering::SeqCst), before);
 
@@ -1486,4 +1497,378 @@ async fn history_and_space() {
 	println!("during import: reply sent after {sent_after:?}, live mail bridged after {seen_after:?}");
 	assert_eq!(owner.find("live during import").await.len(), 1);
 	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 2);
+}
+
+/// The owner's encrypting client, built on the same library real clients use.
+struct Device {
+	owner: Owner,
+	machine: OlmMachine,
+	since: Option<String>,
+}
+
+impl Device {
+	async fn open(owner: Owner) -> Self {
+		let me = owner
+			.call(Method::GET, &["_matrix", "client", "v3", "account", "whoami"], None)
+			.await;
+		let user = UserId::parse(me["user_id"].as_str().unwrap()).unwrap();
+		let id = me["device_id"].as_str().unwrap().to_owned();
+		let machine = OlmMachineBuilder::new(&user, id.as_str().into()).build().await.unwrap();
+		Self {
+			owner,
+			machine,
+			since: None,
+		}
+	}
+
+	async fn post(&self, path: &[&str], body: Value) -> Vec<u8> {
+		let response = reqwest::Client::new()
+			.post(self.owner.url(path))
+			.bearer_auth(&self.owner.token)
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		assert!(response.status().is_success(), "{path:?}: {}", response.status());
+		response.bytes().await.unwrap().to_vec()
+	}
+
+	async fn to_device(&self, request: &ToDeviceRequest) {
+		let kind = request.event_type.to_string();
+		let path = [
+			"_matrix",
+			"client",
+			"v3",
+			"sendToDevice",
+			&kind,
+			request.txn_id.as_str(),
+		];
+		self.owner
+			.call(Method::PUT, &path, Some(json!({ "messages": request.messages })))
+			.await;
+		let done: api::to_device::send_event_to_device::v3::Response = answer(b"{}");
+		self.machine.mark_request_as_sent(&request.txn_id, &done).await.unwrap();
+	}
+
+	async fn flush(&self) {
+		for request in self.machine.outgoing_requests().await.unwrap() {
+			let id = request.request_id();
+			match request.request() {
+				AnyOutgoingRequest::KeysUpload(r) => {
+					let mut body = json!({ "one_time_keys": r.one_time_keys, "fallback_keys": r.fallback_keys });
+					if let Some(keys) = &r.device_keys {
+						body["device_keys"] = json!(keys);
+					}
+					let bytes = self.post(&["_matrix", "client", "v3", "keys", "upload"], body).await;
+					let done: api::keys::upload_keys::v3::Response = answer(&bytes);
+					self.machine.mark_request_as_sent(id, &done).await.unwrap();
+				}
+				AnyOutgoingRequest::KeysQuery(r) => {
+					let body = json!({ "device_keys": r.device_keys });
+					let bytes = self.post(&["_matrix", "client", "v3", "keys", "query"], body).await;
+					let done: api::keys::get_keys::v3::Response = answer(&bytes);
+					self.machine.mark_request_as_sent(id, &done).await.unwrap();
+				}
+				AnyOutgoingRequest::ToDeviceRequest(r) => self.to_device(r).await,
+				other => panic!("unexpected request {other:?}"),
+			}
+		}
+	}
+
+	async fn sync(&mut self) {
+		let mut url = self.owner.url(&["_matrix", "client", "v3", "sync"]);
+		url.query_pairs_mut().append_pair("timeout", "0");
+		if let Some(since) = &self.since {
+			url.query_pairs_mut().append_pair("since", since);
+		}
+		let body: Value = reqwest::Client::new()
+			.get(url)
+			.bearer_auth(&self.owner.token)
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		let events = body["to_device"]["events"].as_array().cloned().unwrap_or_default();
+		let events = events.iter().map(|e| Raw::new(e).unwrap().cast_unchecked()).collect();
+		let changed = serde_json::from_value(body["device_lists"].clone()).unwrap_or_default();
+		let counts: BTreeMap<_, _> =
+			serde_json::from_value(body["device_one_time_keys_count"].clone()).unwrap_or_default();
+		self.machine
+			.receive_sync_changes(
+				EncryptionSyncChanges {
+					to_device_events: events,
+					changed_devices: &changed,
+					one_time_keys_counts: &counts,
+					unused_fallback_keys: None,
+					next_batch_token: None,
+				},
+				&TRUST,
+			)
+			.await
+			.unwrap();
+		self.since = body["next_batch"].as_str().map(str::to_owned);
+		self.flush().await;
+	}
+
+	/// (outer type, decrypted content) of every message event, oldest first. Panics if the bridge
+	/// posted anything in the clear.
+	async fn read(&mut self, room: &str) -> Vec<Value> {
+		self.sync().await;
+		let mut url = self.owner.url(&["_matrix", "client", "v3", "rooms", room, "messages"]);
+		url.set_query(Some("dir=b&limit=100"));
+		let page: Value = reqwest::Client::new()
+			.get(url)
+			.bearer_auth(&self.owner.token)
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		let mut contents = Vec::new();
+		for event in page["chunk"].as_array().unwrap().iter().rev() {
+			let from_bridge = event["sender"].as_str().unwrap().starts_with("@mail");
+			if event["type"] == "m.room.message" {
+				assert!(!from_bridge, "posted in the clear: {event}");
+			}
+			if event["type"] != "m.room.encrypted" || !from_bridge {
+				continue;
+			}
+			let raw = Raw::new(event).unwrap().cast_unchecked();
+			let room = RoomId::parse(room).unwrap();
+			let open = self.machine.decrypt_room_event(&raw, &room, &TRUST).await.unwrap();
+			let inner: Value = serde_json::from_str(open.event.json().get()).unwrap();
+			contents.push(inner["content"].clone());
+		}
+		contents
+	}
+
+	async fn say_encrypted(&mut self, room: &str, content: Value) -> String {
+		let id = RoomId::parse(room).unwrap();
+		let me = self.machine.user_id().to_owned();
+		let bot = UserId::parse("@mailbot:droak.sh").unwrap();
+		let users = [me.as_ref(), bot.as_ref()];
+		self.machine.update_tracked_users(users).await.unwrap();
+		let (query, request) = self.machine.query_keys_for_users(users);
+		let bytes = self
+			.post(
+				&["_matrix", "client", "v3", "keys", "query"],
+				json!({ "device_keys": request.device_keys }),
+			)
+			.await;
+		let done: api::keys::get_keys::v3::Response = answer(&bytes);
+		self.machine.mark_request_as_sent(&query, &done).await.unwrap();
+		if let Some((claim, request)) = self.machine.get_missing_sessions(users.into_iter()).await.unwrap() {
+			let body = json!({ "one_time_keys": request.one_time_keys });
+			let bytes = self.post(&["_matrix", "client", "v3", "keys", "claim"], body).await;
+			let done: api::keys::claim_keys::v3::Response = answer(&bytes);
+			self.machine.mark_request_as_sent(&claim, &done).await.unwrap();
+		}
+		for request in self
+			.machine
+			.share_room_key(&id, users.into_iter(), EncryptionSettings::default())
+			.await
+			.unwrap()
+		{
+			self.to_device(&request).await;
+		}
+		let raw = Raw::new(&content).unwrap().cast_unchecked();
+		let sealed = self
+			.machine
+			.encrypt_room_event_raw(&id, "m.room.message", &raw)
+			.await
+			.unwrap();
+		let mut outer: Value = serde_json::from_str(sealed.content.json().get()).unwrap();
+		if let Some(relation) = content.get("m.relates_to") {
+			outer["m.relates_to"] = relation.clone();
+		}
+		self.owner.send(room, "m.room.encrypted", outer).await
+	}
+}
+
+const TRUST: DecryptionSettings = DecryptionSettings {
+	sender_device_trust_requirement: TrustRequirement::Untrusted,
+};
+
+fn answer<R: IncomingResponse>(body: &[u8]) -> R {
+	let response = axum::http::Response::builder().status(200).body(body).unwrap();
+	R::try_from_http_response(response).ok().unwrap()
+}
+
+/// Ticks until the owner can read a message containing `needle` in the room.
+async fn readable(engine: &mut Engine, device: &mut Device, room: &str, needle: &str) -> Value {
+	let deadline = Instant::now() + Duration::from_secs(60);
+	loop {
+		engine.tick().await.unwrap();
+		let found = device
+			.read(room)
+			.await
+			.into_iter()
+			.find(|c| c["body"].as_str().is_some_and(|b| b.contains(needle)));
+		if let Some(found) = found {
+			return found;
+		}
+		assert!(Instant::now() < deadline, "timed out waiting for {needle}");
+		tokio::time::sleep(Duration::from_millis(300)).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and the Stalwart and Tuwunel images"]
+async fn encrypted_rooms() {
+	let dir = tempfile::tempdir().unwrap();
+	let (_mail, mail_base, mut boxes) = stalwart("e2ee").await;
+	let (_bob, alice, yuta) = (boxes.pop().unwrap(), boxes.pop().unwrap(), boxes.pop().unwrap());
+	let proxy = Proxy {
+		upstream: mail_base,
+		lose_answer: Arc::default(),
+		submissions: Arc::default(),
+		poison: Arc::default(),
+	};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+	let proxy_app = Router::new().fallback(forward).with_state(proxy.clone());
+	tokio::spawn(async move { axum::serve(listener, proxy_app).await.unwrap() });
+	let bind = std::env::var("MMB_IT_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+	let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+	let (_hs, owner) = tuwunel("e2ee", dir.path(), listener.local_addr().unwrap().port()).await;
+	let mut device = Device::open(owner.clone()).await;
+	device.sync().await;
+
+	let state_dir = dir.path().display().to_string();
+	let config = |encrypt: &str| {
+		let vars = [
+			("MMB_HOMESERVER_URL", owner.base.as_str()),
+			("MMB_SERVER_NAME", "droak.sh"),
+			("MMB_OWNER_MXID", "@me:droak.sh"),
+			("MMB_AS_TOKEN", "as-secret"),
+			("MMB_HS_TOKEN", "hs-secret"),
+			("MMB_DOUBLEPUPPET_TOKEN", "as_token:dp-secret"),
+			("MMB_JMAP_URL", proxy_url.as_str()),
+			("MMB_STATE_DIR", state_dir.as_str()),
+			("MMB_ENCRYPT", encrypt),
+		]
+		.map(|(k, v)| (k.to_owned(), v.to_owned()));
+		Arc::new(Config::from_vars(vars).unwrap())
+	};
+	let accounts = parse_accounts(&format!("{} {}", yuta.login, yuta.password)).unwrap();
+	let database = dir.path().join("bridge.db");
+	let state = Arc::new(State::open(&database).unwrap());
+	let app = App {
+		config: config("true"),
+		state: state.clone(),
+		wake: Arc::new(Notify::new()),
+	};
+	tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+	let mut engine = Engine::new(config("true"), accounts.clone(), state.clone()).unwrap();
+	engine.poll = Duration::ZERO;
+	engine.start().await.unwrap();
+	engine.tick().await.unwrap();
+
+	let upload = format!(
+		"{}/jmap/upload/{}/",
+		alice.base,
+		alice.session().await["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+			.as_str()
+			.unwrap()
+	);
+	let blob: Value = reqwest::Client::new()
+		.post(upload)
+		.basic_auth(&alice.login, Some(&alice.password))
+		.header("content-type", "application/pdf")
+		.body("%PDF secret fixture")
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	alice
+		.submit(json!({
+			"from": [{ "email": "alice@example.test" }], "to": [{ "email": "yuta@example.test" }],
+			"subject": "sealed",
+			"bodyValues": { "t": { "value": "the secret plan" } },
+			"textBody": [{ "partId": "t", "type": "text/plain" }],
+			"attachments": [{ "blobId": blob["blobId"], "type": "application/pdf", "name": "plan.pdf", "disposition": "attachment" }],
+		}))
+		.await;
+	until(&mut engine, "the room", async || !thread_rooms(&database).is_empty()).await;
+	let room = thread_rooms(&database).remove(0);
+	let file = readable(&mut engine, &mut device, &room, "plan.pdf").await;
+	let message = readable(&mut engine, &mut device, &room, "the secret plan").await;
+	assert!(message["body"].as_str().unwrap().contains("From:"));
+
+	// The attachment is stored encrypted and opens with the key in the message.
+	assert!(file["url"].is_null(), "{file}");
+	let media = file["file"]["url"].as_str().unwrap().strip_prefix("mxc://").unwrap();
+	let (server, id) = media.split_once('/').unwrap();
+	let stored = reqwest::Client::new()
+		.get(owner.url(&["_matrix", "client", "v1", "media", "download", server, id]))
+		.bearer_auth(&owner.token)
+		.send()
+		.await
+		.unwrap()
+		.bytes()
+		.await
+		.unwrap();
+	assert!(!stored.windows(6).any(|w| w == b"secret"));
+	let info: MediaEncryptionInfo = serde_json::from_value(file["file"].clone()).unwrap();
+	let mut ciphertext = stored.as_ref();
+	let mut plain = Vec::new();
+	AttachmentDecryptor::new(&mut ciphertext, info)
+		.unwrap()
+		.read_to_end(&mut plain)
+		.unwrap();
+	assert_eq!(plain, b"%PDF secret fixture");
+
+	// A message in the clear is never mailed.
+	owner.say(&room, "plain text must stay here").await;
+	readable(
+		&mut engine,
+		&mut device,
+		&room,
+		"this room is encrypted and the message was not",
+	)
+	.await;
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 0);
+
+	// Neither is something that cannot be decrypted.
+	let junk = json!({ "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA", "session_id": "nope",
+		"sender_key": "nope", "device_id": "nope" });
+	owner.send(&room, "m.room.encrypted", junk).await;
+	settle(&mut engine).await;
+	assert_eq!(count(&database, "SELECT count(*) FROM sealed"), 1);
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 0);
+
+	// An encrypted reply is mailed once.
+	device
+		.say_encrypted(&room, json!({ "msgtype": "m.text", "body": "agreed, in private" }))
+		.await;
+	readable(&mut engine, &mut device, &room, "Sent to").await;
+	until(&mut engine, "delivery", async || {
+		!alice.received("agreed, in private").await.is_empty()
+	})
+	.await;
+	settle(&mut engine).await;
+	assert_eq!(proxy.submissions.load(Ordering::SeqCst), 1);
+	assert_eq!(alice.received("agreed, in private").await.len(), 1);
+
+	// A restart keeps the same device and keys.
+	drop(engine);
+	let mut engine = Engine::new(config("true"), accounts.clone(), state.clone()).unwrap();
+	engine.poll = Duration::ZERO;
+	engine.start().await.unwrap();
+	device
+		.say_encrypted(&room, json!({ "msgtype": "m.text", "body": "after the restart" }))
+		.await;
+	until(&mut engine, "delivery after restart", async || {
+		!alice.received("after the restart").await.is_empty()
+	})
+	.await;
+
+	// Without keys the bridge refuses to run rather than post into the room in the clear.
+	let mut off = Engine::new(config("false"), accounts, state.clone()).unwrap();
+	assert!(off.start().await.is_err());
 }
